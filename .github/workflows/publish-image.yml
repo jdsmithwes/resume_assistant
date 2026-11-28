@@ -1,0 +1,40 @@
+name: Publish image
+
+# Publishes the ready-to-run image people use for their own copy:
+#   docker run -p 7860:7860 -e ANTHROPIC_API_KEY=... -v jams-resumes:/data ghcr.io/<owner>/jams-resume-tool
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "infra/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, smoke test and push
+        run: |
+          IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/jams-resume-tool
+          docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
+          docker run --rm $IMAGE:${{ github.sha }} python -c "import app; assert app.LOCAL_MODE; print('local mode OK')"
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            docker tag $IMAGE:latest $IMAGE:${GITHUB_REF_NAME}
+            docker push $IMAGE:${GITHUB_REF_NAME}
+          fi
+          echo "Published $IMAGE:latest" >> $GITHUB_STEP_SUMMARY

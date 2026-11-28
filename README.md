@@ -3,7 +3,41 @@
 Builds ATS-friendly, industry-standard resumes from typed, spoken, or photographed input,
 tailored to a job description, exported as **PDF** and **Word (.docx)**.
 
-## Setup
+**Try it:** the [hosted version](https://d2y2udmwaby851.cloudfront.net) is free to use with a daily limit. Want unlimited use? Run your own copy
+with your own Claude API key - it takes about five minutes.
+
+## Run your own copy
+
+You pay Anthropic directly for your own usage (set a monthly spend limit in the console), and nothing
+depends on the hosted site. No AWS account is needed: your own copy runs in **single-user mode** - no
+sign-in, and saved resumes stay on your computer.
+
+**1. Get a Claude API key** at [console.anthropic.com](https://console.anthropic.com/settings/keys)
+and set a monthly spend limit under Billing.
+
+**2a. Easiest - Docker** (install [Docker Desktop](https://www.docker.com/products/docker-desktop/) first):
+
+```bash
+docker run -p 7860:7860 -e ANTHROPIC_API_KEY=your-key -v jams-resumes:/data ghcr.io/jdsmithwes/jams-resume-tool
+```
+
+Open http://localhost:7860. The `jams-resumes` volume keeps your saved resumes between runs.
+
+**2b. From the code** (Python 3.11):
+
+```bash
+git clone https://github.com/jdsmithwes/resume_assistant.git
+cd resume_assistant
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cp .env.example .env          # paste your key into ANTHROPIC_API_KEY; leave the AWS settings blank
+.venv/bin/python app.py       # open http://127.0.0.1:7860
+```
+
+Saved resumes go to `~/.jams-resume-tool` (change with `LOCAL_DATA_DIR`).
+
+**2c. Your own hosted, multi-user site on AWS** - see [Hosting](#hosting-aws-and-cicd-github-actions) below.
+
+## Setup (development)
 
 ```bash
 cd ~/resume_assistant

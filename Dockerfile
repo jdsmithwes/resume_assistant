@@ -8,7 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     GRADIO_SERVER_NAME=0.0.0.0 \
     GRADIO_SERVER_PORT=7860 \
     GRADIO_ANALYTICS_ENABLED=False \
-    HF_HOME=/opt/hf
+    HF_HOME=/opt/hf \
+    LOCAL_DATA_DIR=/data
 
 WORKDIR /app
 
@@ -24,9 +25,15 @@ COPY app.py ./
 COPY resume_ai ./resume_ai
 COPY assets ./assets
 
-# Run as an unprivileged user.
-RUN useradd --create-home --uid 10001 app && chown -R app /app /opt/hf
+# Run as an unprivileged user. /data holds saved resumes in single-user mode (mount a volume to keep them).
+RUN useradd --create-home --uid 10001 app && mkdir -p /data && chown -R app /app /opt/hf /data
 USER app
+VOLUME ["/data"]
+
+LABEL org.opencontainers.image.title="Jam's Resume Tool" \
+      org.opencontainers.image.description="ATS-friendly resumes from your own words, powered by Claude. Bring your own Anthropic API key." \
+      org.opencontainers.image.source="https://github.com/jdsmithwes/resume_assistant" \
+      org.opencontainers.image.licenses="MIT"
 
 EXPOSE 7860
 CMD ["python", "app.py"]

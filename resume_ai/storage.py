@@ -1,6 +1,7 @@
 """User profiles and saved resume sessions.
 
-Files always live in S3, one folder per Cognito user id (`sub`):
+Files live in S3 when RESUME_BUCKET is set, otherwise in a local folder (LOCAL_DATA_DIR,
+default ~/.jams-resume-tool) for single-user copies. One folder per user id:
 
     users/<user_id>/sessions/<session_id>/resume.docx
     users/<user_id>/sessions/<session_id>/resume.pdf
@@ -87,8 +88,69 @@ def _prefix(user_id: str, session_id: str | None = None) -> str:
     return p + f"{session_id}/" if session_id else p
 
 
+# ---------------------------------------------------------------------------
+# Blob store: S3 when RESUME_BUCKET is set, else a local folder
+# ---------------------------------------------------------------------------
+def local_dir() -> Path:
+    return Path(os.getenv("LOCAL_DATA_DIR") or Path.home() / ".jams-resume-tool").expanduser()
+
+
+def _local(key: str) -> Path:
+    path = (local_dir() / key).resolve()
+    if local_dir().resolve() not in path.parents:
+        raise ValueError("Invalid path.")
+    return path
+
+
 def _put_file(key: str, data: bytes, ctype: str) -> None:
-    _s3().put_object(Bucket=_bucket(), Key=key, Body=data, ContentType=ctype, ServerSideEncryption="AES256")
+    if enabled():
+        _s3().put_object(Bucket=_bucket(), Key=key, Body=data, ContentType=ctype, ServerSideEncryption="AES256")
+        return
+    path = _local(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)   # atomic: a half-written file is never listed
+
+
+def _get_file(key: str) -> bytes | None:
+    if enabled():
+        try:
+            return _s3().get_object(Bucket=_bucket(), Key=key)["Body"].read()
+        except _s3().exceptions.NoSuchKey:
+            return None
+    path = _local(key)
+    return path.read_bytes() if path.exists() else None
+
+
+def _keys(prefix: str) -> list[str]:
+    if enabled():
+        s3, out = _s3(), []
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=_bucket(), Prefix=prefix):
+            out += [o["Key"] for o in page.get("Contents", [])]
+        return out
+    root = local_dir()
+    base = _local(prefix) if prefix else root
+    if not base.exists():
+        return []
+    return [str(f.relative_to(root)) for f in base.rglob("*") if f.is_file() and not f.name.endswith(".tmp")]
+
+
+def _delete_prefix(prefix: str) -> None:
+    keys = _keys(prefix)
+    if enabled():
+        if keys:
+            _s3().delete_objects(Bucket=_bucket(), Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True})
+        return
+    for k in keys:
+        _local(k).unlink(missing_ok=True)
+
+
+def _copy_to(key: str, dest: Path) -> None:
+    data = _get_file(key)
+    if data is None:
+        raise FileNotFoundError(key)
+    Path(dest).write_bytes(data)
 
 
 def _plain(v):
@@ -130,11 +192,8 @@ def _record_list(user_id: str) -> list[dict]:
                 break
             kwargs["ExclusiveStartKey"] = r["LastEvaluatedKey"]
         return [{k: _plain(i.get(k)) for k in _META_FIELDS if k in i} for i in items]
-    s3, bucket = _s3(), _bucket()
-    keys = []
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=_prefix(user_id)):
-        keys += [o["Key"] for o in page.get("Contents", []) if o["Key"].endswith("/meta.json")]
-    metas = [json.loads(s3.get_object(Bucket=bucket, Key=k)["Body"].read()) for k in keys]
+    keys = [k for k in _keys(_prefix(user_id)) if k.endswith("/meta.json")]
+    metas = [json.loads(b) for k in keys if (b := _get_file(k)) is not None]
     return sorted(metas, key=lambda m: m.get("saved_at", ""), reverse=True)
 
 
@@ -146,10 +205,11 @@ def _record_get(user_id: str, session_id: str) -> tuple[dict, dict]:
         if not item:
             raise KeyError("That session no longer exists.")
         return {k: _plain(item.get(k)) for k in _META_FIELDS if k in item}, json.loads(item["body"])
-    p, s3, bucket = _prefix(user_id, session_id), _s3(), _bucket()
-    meta = json.loads(s3.get_object(Bucket=bucket, Key=p + "meta.json")["Body"].read())
-    body = json.loads(s3.get_object(Bucket=bucket, Key=p + "session.json")["Body"].read())
-    return meta, body
+    p = _prefix(user_id, session_id)
+    meta, body = _get_file(p + "meta.json"), _get_file(p + "session.json")
+    if meta is None or body is None:
+        raise KeyError("That session no longer exists.")
+    return json.loads(meta), json.loads(body)
 
 
 def _record_delete(user_id: str, session_id: str) -> None:
@@ -166,11 +226,8 @@ def get_profile(user_id: str) -> dict:
     if using_dynamodb():
         item = _table().get_item(Key={"pk": f"USER#{user_id}", "sk": "PROFILE"}).get("Item") or {}
         return {k: _plain(v) for k, v in item.items() if k not in ("pk", "sk")}
-    try:
-        obj = _s3().get_object(Bucket=_bucket(), Key=f"users/{user_id}/profile.json")
-        return json.loads(obj["Body"].read())
-    except _s3().exceptions.NoSuchKey:
-        return {}
+    data = _get_file(f"users/{user_id}/profile.json")
+    return json.loads(data) if data else {}
 
 
 def update_profile(user_id: str, **fields) -> None:
@@ -271,19 +328,19 @@ def download_original(user_id: str, session_id: str, out_dir: Path, file_name: s
     dest_dir = Path(out_dir) / user_id / session_id
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / (Path(file_name).stem + file_ext)
-    _s3().download_file(_bucket(), _prefix(user_id, session_id) + "original" + file_ext, str(dest))
+    _copy_to(_prefix(user_id, session_id) + "original" + file_ext, dest)
     return str(dest)
 
 
 def download_files(user_id: str, session_id: str, out_dir: Path, base_name: str) -> tuple[str, str]:
     """Fetch the exact .docx and .pdf that were saved. Returns (docx_path, pdf_path)."""
-    s3, bucket, p = _s3(), _bucket(), _prefix(user_id, session_id)
+    p = _prefix(user_id, session_id)
     out_dir = Path(out_dir) / user_id / session_id   # per-user folder: no name clashes between users
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
     for ext in ("docx", "pdf"):
         dest = out_dir / f"{base_name}.{ext}"
-        s3.download_file(bucket, p + f"resume.{ext}", str(dest))
+        _copy_to(p + f"resume.{ext}", dest)
         paths.append(str(dest))
     return paths[0], paths[1]
 
@@ -291,10 +348,7 @@ def download_files(user_id: str, session_id: str, out_dir: Path, base_name: str)
 def delete_session(user_id: str, session_id: str) -> None:
     """Delete the record and its files (the bucket keeps old file versions for 30 days)."""
     _record_delete(user_id, session_id)
-    s3, bucket, p = _s3(), _bucket(), _prefix(user_id, session_id)
-    keys = [{"Key": o["Key"]} for o in s3.list_objects_v2(Bucket=bucket, Prefix=p).get("Contents", [])]
-    if keys:
-        s3.delete_objects(Bucket=bucket, Delete={"Objects": keys, "Quiet": True})
+    _delete_prefix(_prefix(user_id, session_id))
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +395,6 @@ def export_all(user_id: str, out_dir: Path) -> str | None:
     sessions = list_sessions(user_id)
     if not sessions:
         return None
-    s3, bucket = _s3(), _bucket()
     dest_dir = Path(out_dir) / user_id
     dest_dir.mkdir(parents=True, exist_ok=True)
     zip_path = dest_dir / f"my_resumes_{datetime.now(timezone.utc):%Y-%m-%d}.zip"
@@ -358,8 +411,7 @@ def export_all(user_id: str, out_dir: Path) -> str | None:
                 while name in used:
                     name, n = f"{stem} ({n}){ext}", n + 1
                 used.add(name)
-                try:
-                    zf.writestr(name, s3.get_object(Bucket=bucket, Key=p + key)["Body"].read())
-                except s3.exceptions.NoSuchKey:
-                    continue
+                data = _get_file(p + key)
+                if data is not None:
+                    zf.writestr(name, data)
     return str(zip_path)

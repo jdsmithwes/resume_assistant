@@ -141,7 +141,7 @@ HELP = {
 
 def _help(key, device):
     text = HELP[key][device]
-    if key == "generate" and ACCOUNTS_ON:
+    if key == "generate" and SAVE_ON:
         text += SAVE_TIP
     if key == "generate" and usage.enabled():
         lim = usage.limits()
@@ -296,6 +296,11 @@ def _finish(draft, analysis, background):
 # Accounts & saved sessions
 # ---------------------------------------------------------------------------
 ACCOUNTS_ON = accounts.enabled() and storage.enabled()
+# Single-user copy (no Cognito): whoever runs it is the one local user; files go to a local folder
+# (or the bucket, if one is set). Saving, sessions and Review work without signing in.
+LOCAL_MODE = not accounts.enabled()
+SAVE_ON = ACCOUNTS_ON or LOCAL_MODE
+LOCAL_USER = accounts.User(user_id="local-user", email="", access_token="", refresh_token="")
 
 
 def _soft(fn, n_outputs):
@@ -337,6 +342,11 @@ def _session_choices(user):
 def _signed_in_outputs(user, note=""):
     """Outputs for: user_state, saved_login, acct_status, signed_out_col, signed_in_col, sessions_dd, password,
     review_locked, review_col, rv_industry, rv_years."""
+    if LOCAL_MODE:
+        where = f"`{storage.local_dir()}`" if not storage.enabled() else "your S3 bucket"
+        return (LOCAL_USER, "", f"**Your own copy** - no account needed. Saved resumes are kept in {where}.",
+                gr.update(visible=False), gr.update(visible=True), _session_choices(LOCAL_USER), "",
+                gr.update(visible=False), gr.update(visible=True), *_profile_prefill(LOCAL_USER))
     if user is None:
         return (None, "", note or "Not signed in. Sign in to save resumes and open them on any later visit.",
                 gr.update(visible=True), gr.update(visible=False), gr.update(choices=[], value=None), "",
@@ -367,7 +377,7 @@ def on_sign_in(email, password):
 
 def on_restore_login(saved_refresh_token):
     """Runs on page load: sign back in with the token saved in this browser."""
-    if not (ACCOUNTS_ON and saved_refresh_token):
+    if LOCAL_MODE or not (ACCOUNTS_ON and saved_refresh_token):
         return _signed_in_outputs(None)
     try:
         user = accounts.refresh(saved_refresh_token)
@@ -696,6 +706,20 @@ PHONE_CSS = """
 """
 
 APP_NAME = "Jam's Resume Tool"
+REPO_URL = os.getenv("REPO_URL", "https://github.com/jdsmithwes/resume_assistant")
+OWN_COPY_MD = f"""Jam's Resume Tool is free and open source. Run your own copy with **your own Claude API key**,
+so your usage never depends on this site's daily limits.
+
+1. Get a Claude API key at [console.anthropic.com](https://console.anthropic.com/settings/keys) and set a monthly spend limit there.
+2. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/), then run:
+
+```
+docker run -p 7860:7860 -e ANTHROPIC_API_KEY=your-key -v jams-resumes:/data ghcr.io/jdsmithwes/jams-resume-tool
+```
+
+3. Open http://localhost:7860. No account needed: your resumes are saved on your own computer.
+
+Prefer the code? Clone or download it from the [GitHub repo]({REPO_URL}) - setup steps are in its README."""
 ASSETS = Path(__file__).parent / "assets"
 _avatar_b64 = base64.b64encode((ASSETS / "jam_avatar.png").read_bytes()).decode()
 AVATAR_SRC = f"data:image/png;base64,{_avatar_b64}"
@@ -715,6 +739,7 @@ HEADER_HTML = f"""
 <div class="jam-header">
   <img src="{AVATAR_SRC}" alt="">
   <span>{APP_NAME}</span>
+  <a class="jam-own" href="{REPO_URL}#run-your-own-copy" target="_blank" rel="noopener">🛠️ Run your own copy</a>
 </div>"""
 
 BRAND_CSS = """
@@ -737,6 +762,9 @@ BRAND_CSS = """
 .tab-help p { margin: 0; line-height: 1.5; }
 .jam-header { display:flex; align-items:center; gap:12px; font-weight:800; font-size:1.35rem; }
 .jam-header img { width:44px; height:44px; }
+.jam-own { margin-left:auto; font-size:.85rem; font-weight:600; text-decoration:none; padding:6px 12px;
+  border-radius:999px; border:1px solid rgba(99,102,241,.35); color:inherit; }
+.jam-own:hover { background: rgba(99,102,241,.08); }
 @keyframes jam-float { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-8px) } }
 @media (prefers-reduced-motion: reduce) { .jam-avatar-wrap { animation:none } }
 @media (max-width: 640px) {
@@ -766,6 +794,9 @@ with gr.Blocks(title=APP_NAME) as demo:
         gr.HTML(HERO_HTML)
         gr.Markdown("### How are you using this app?\nWe'll set up the inputs to fit your screen and keyboard.")
         device_pick = gr.Radio(["📱 Cell phone", "💻 Computer"], label="I'm on a...", elem_classes="device-pick")
+        with gr.Accordion("🛠️ Run your own copy (free, open source, bring your own Claude key)", open=False,
+                          visible=not LOCAL_MODE):
+            gr.Markdown(OWN_COPY_MD)
 
     with gr.Column(visible=False, elem_classes="phone-ui") as main_app:
         gr.HTML(HEADER_HTML)
@@ -849,8 +880,10 @@ with gr.Blocks(title=APP_NAME) as demo:
                 revision = gr.Textbox(label="Request changes", elem_classes="kb-text",
                                       placeholder="e.g. make the summary punchier, add my Kubernetes work at Acme, shorten bullets")
                 revise_btn = gr.Button("Revise")
-                with gr.Group(visible=ACCOUNTS_ON):
-                    gr.Markdown("**💾 Save to my sessions** — needs a free account (see the 👤 Account tab). "
+                with gr.Group(visible=SAVE_ON):
+                    gr.Markdown("**💾 Save to my sessions** — your saved resumes are on the 📁 My resumes tab."
+                                if LOCAL_MODE else
+                                "**💾 Save to my sessions** — needs a free account (see the 👤 Account tab). "
                                 "Saved resumes are there whenever you sign in again.")
                     session_title = gr.Textbox(label="Session name (optional)", elem_classes="kb-words",
                                                placeholder="e.g. Fabrikam - Senior Data Analyst")
@@ -859,7 +892,7 @@ with gr.Blocks(title=APP_NAME) as demo:
                         save_new_btn = gr.Button("Save as a new copy")
 
             # ---- Review an existing resume (signed-in users) ---------------
-            with gr.Tab("📄 Review my resume", visible=ACCOUNTS_ON):
+            with gr.Tab("📄 Review my resume", visible=SAVE_ON):
                 gr.Markdown("**What to provide:** your current resume (PDF, Word, a photo or text), your industry and "
                             "how long you've worked in it. We'll review it like a recruiter in your field, fix what "
                             "trips up ATS screening software, and show you exactly what changed. Your original is "
@@ -890,7 +923,7 @@ with gr.Blocks(title=APP_NAME) as demo:
                         rv_preview = gr.Markdown()
 
             # ---- Tab 4 -----------------------------------------------------
-            with gr.Tab("👤 Account", visible=ACCOUNTS_ON):
+            with gr.Tab("📁 My resumes" if LOCAL_MODE else "👤 Account", visible=SAVE_ON):
                 acct_status = gr.Markdown("Not signed in. Sign in to save resumes and open them on any later visit.")
                 with gr.Column() as signed_out_col:
                     acct_email = gr.Textbox(label="Email", type="email", elem_classes="kb-email")
@@ -918,7 +951,7 @@ with gr.Blocks(title=APP_NAME) as demo:
                         delete_btn = gr.Button("Delete", variant="stop")
                     download_all_btn = gr.Button("⬇️ Download all my resumes (.zip)")
                     download_all_file = gr.File(label="Your resumes", visible=False)
-                    sign_out_btn = gr.Button("Sign out")
+                    sign_out_btn = gr.Button("Sign out", visible=not LOCAL_MODE)
 
     PHONE_FIELDS = [f_name, f_email, f_phone, f_city, f_linkedin, f_title, f_company, f_dates, f_did,
                     f_earlier, f_edu, f_skills]

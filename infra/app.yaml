@@ -18,7 +18,7 @@ Parameters:
     Type: String
   ResumeBucket:
     Type: String
-    Default: resume-assistant-user-resumes-573509103721
+    Description: Same S3 bucket as the foundation stack
   DataTable:
     Type: String
     Default: resume-assistant-data
