@@ -142,7 +142,7 @@ HELP = {
 def _help(key, device):
     text = HELP[key][device]
     if key == "generate" and SAVE_ON:
-        text += SAVE_TIP
+        text += " Tap 💾 **Save** to keep it on the 📁 My resumes tab." if LOCAL_MODE else SAVE_TIP
     if key == "generate" and usage.enabled():
         lim = usage.limits()
         text += (f" Free use: {lim['user']} Claude actions a day when signed in, {lim['anon']} without an account "
