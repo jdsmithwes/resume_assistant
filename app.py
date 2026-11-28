@@ -63,6 +63,51 @@ def _combine(picks, text):
     return "; ".join([*(picks or []), *([text.strip()] if (text or "").strip() else [])])
 
 
+SAVE_TIP = " Signed in? Tap **💾 Save** to keep it in your sessions for next time."
+
+HELP = {
+    "overview": {
+        "computer": "**Three quick steps:** ① tell us about your background → ② add the job you're applying for → "
+                    "③ generate, review and download your resume.",
+        "phone": "**Three quick steps:** ① your background → ② the job you want → ③ generate & download.",
+    },
+    "background": {
+        "computer": "**What to provide:** your work history, skills, education and contact info. Type or paste it in "
+                    "any order - rough notes are fine. You can also record yourself talking through your experience, "
+                    "or upload an old resume, LinkedIn screenshot or certificate and we'll add the text for you. "
+                    "Only include things that are true; the tool won't invent experience.",
+        "phone": "**What to provide:** your contact info, your current job and what you achieved there. Short answers "
+                 "are fine, and numbers (like \"cut costs 10%\") make stronger bullets. Earlier jobs, education and "
+                 "skills are in the third section. Rather talk? Tap 🎤 **Record** below. Have an old resume? Tap "
+                 "**Files / photos** to snap or upload it.",
+    },
+    "job": {
+        "computer": "**What to provide:** the job posting you're applying for. Paste the full description, or upload a "
+                    "screenshot/PDF of it (or use your webcam) and click **Read posting & append**. Then click "
+                    "**🔍 Analyze ATS keywords** to see what the employer's screening software looks for. Optional, "
+                    "but it makes your resume much more targeted.",
+        "phone": "**What to provide:** the job you're applying for. Copy the posting from the job site and paste it "
+                 "below, or screenshot it, upload the image and tap **Read posting & append**. Tap **🔍 Analyze ATS "
+                 "keywords** to see what the employer screens for. Optional, but it makes your resume more targeted.",
+    },
+    "generate": {
+        "computer": "**What to do here:** optionally add preferences (length, emphasis, format), then click "
+                    "**✨ Generate resume**. Review the preview, ATS match score and *Gaps & questions* - add any real "
+                    "experience it asks about on tab 1 and regenerate, or describe changes under **Request changes** "
+                    "and click **Revise**. Download the Word or PDF when you're happy.",
+        "phone": "**What to do here:** tap any quick preferences, then **✨ Generate resume**. Check the preview and "
+                 "*Gaps & questions*; tap quick changes and **Revise** to adjust. Download Word or PDF when you're happy.",
+    },
+}
+
+
+def _help(key, device):
+    text = HELP[key][device]
+    if key == "generate" and ACCOUNTS_ON:
+        text += SAVE_TIP
+    return text
+
+
 def on_device(choice):
     phone = choice.startswith("📱")
     device = "phone" if phone else "computer"
@@ -80,7 +125,8 @@ def on_device(choice):
         gr.update(visible=not phone),                  # JD webcam
         gr.update(visible=phone), gr.update(visible=phone),       # pref / revision quick picks
         bg_update,
-        gr.update(value=f"Using the **{'phone' if phone else 'computer'}** layout."),
+        gr.update(value=f"Using the **{'phone' if phone else 'computer'}** layout.\n\n{_help('overview', device)}"),
+        _help("background", device), _help("job", device), _help("generate", device),
     )
 
 
@@ -444,6 +490,9 @@ BRAND_CSS = """
 .jam-kicker { display:inline-block; font-size:.78rem; letter-spacing:.08em; text-transform:uppercase;
   color:#fbcfe8; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.15);
   padding:4px 10px; border-radius:999px; }
+.tab-help { background: rgba(99,102,241,.07); border-left: 4px solid #6366f1; border-radius: 10px;
+  padding: 10px 14px !important; margin-bottom: 6px; }
+.tab-help p { margin: 0; line-height: 1.5; }
 .jam-header { display:flex; align-items:center; gap:12px; font-weight:800; font-size:1.35rem; }
 .jam-header img { width:44px; height:44px; }
 @keyframes jam-float { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-8px) } }
@@ -482,9 +531,9 @@ with gr.Blocks(title=APP_NAME) as demo:
         with gr.Tabs():
             # ---- Tab 1 -----------------------------------------------------
             with gr.Tab("1 · Your background"):
+                help_bg = gr.Markdown(elem_classes="tab-help")
                 # Phone: short guided fields instead of one long free-form box.
                 with gr.Column(visible=False) as phone_bg:
-                    gr.Markdown("Fill in what you can - short answers are fine. Tap 🎤 below to talk instead of typing.")
                     with gr.Accordion("Contact info", open=True):
                         f_name = gr.Textbox(label="Full name", elem_classes="kb-name")
                         f_email = gr.Textbox(label="Email", type="email", elem_classes="kb-email")
@@ -520,6 +569,7 @@ with gr.Blocks(title=APP_NAME) as demo:
 
             # ---- Tab 2 -----------------------------------------------------
             with gr.Tab("2 · Target job"):
+                help_job = gr.Markdown(elem_classes="tab-help")
                 jd = gr.Textbox(label="Job description", lines=12, elem_classes="kb-text",
                                 placeholder="Paste the job posting here, or photograph/upload it below.")
                 with gr.Row():
@@ -534,6 +584,7 @@ with gr.Blocks(title=APP_NAME) as demo:
 
             # ---- Tab 3 -----------------------------------------------------
             with gr.Tab("3 · Generate resume"):
+                help_gen = gr.Markdown(elem_classes="tab-help")
                 pref_picks = gr.CheckboxGroup(PREF_CHOICES, label="Quick preferences (tap any)", visible=False)
                 prefs = gr.Textbox(label="Preferences (optional)", lines=2, elem_classes="kb-text",
                                    placeholder="e.g. keep to one page, emphasize leadership, US format, omit projects...")
@@ -596,9 +647,9 @@ with gr.Blocks(title=APP_NAME) as demo:
 
     # ---- Wiring --------------------------------------------------------------
     device_pick.change(
-        lambda c: on_device(c) if c else (gr.update(),) * 10, [device_pick],
+        lambda c: on_device(c) if c else (gr.update(),) * 13, [device_pick],
         [device_state, welcome, main_app, phone_bg, computer_bg_extra, jd_cam_col, pref_picks, rev_picks,
-         background, device_note])
+         background, device_note, help_bg, help_job, help_gen])
     switch_btn.click(on_switch, None, [welcome, main_app, device_pick])
 
     bg_transcribe.click(on_transcribe, [bg_audio, background], [background, bg_audio])
