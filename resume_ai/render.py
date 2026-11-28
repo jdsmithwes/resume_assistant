@@ -236,13 +236,15 @@ def to_pdf(r: Resume, path: Path) -> Path:
 
 def to_markdown(r: Resume) -> str:
     c = r.contact
-    md = [f"# {c.full_name}", f"**{r.headline}**", _contact_line(r), "", "## Professional Summary", r.summary]
+    md = [f"# {c.full_name}", f"**{r.headline}**", "", _contact_line(r), "", "## Professional Summary", r.summary]
     if r.skills:
         md += ["", "## Skills"] + [f"- **{g.category}:** {', '.join(g.skills)}" for g in r.skills]
     if r.experience:
         md += ["", "## Professional Experience"]
         for e in r.experience:
-            md += [f"### {e.job_title} — {e.company}", f"*{e.location}  ·  {e.start_date} – {e.end_date}*"]
+            dates = " – ".join(x for x in [e.start_date, e.end_date] if x)
+            meta = "  ·  ".join(x for x in [e.location, dates] if x)
+            md += [f"### {e.job_title} — {e.company}"] + ([f"*{meta}*"] if meta else [])
             md += [f"- {b}" for b in e.bullets] + [""]
     if r.education:
         md += ["## Education"] + [f"- **{ed.degree}**, {ed.institution} {ed.graduation_date}" for ed in r.education]
