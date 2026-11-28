@@ -1,0 +1,10 @@
+# secrets
+.env
+# python
+.venv/
+__pycache__/
+*.pyc
+# generated resumes
+*.docx
+*.pdf
+.DS_Store
