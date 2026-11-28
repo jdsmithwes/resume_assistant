@@ -26,15 +26,41 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build, smoke test and push
+      # One image name that works on Intel/AMD PCs and on Apple Silicon Macs / ARM machines.
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Image name and tags
+        id: meta
         run: |
           IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/jams-resume-tool
-          docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
-          docker run --rm $IMAGE:${{ github.sha }} python -c "import app; assert app.LOCAL_MODE; print('local mode OK')"
-          docker push $IMAGE:${{ github.sha }}
-          docker push $IMAGE:latest
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            docker tag $IMAGE:latest $IMAGE:${GITHUB_REF_NAME}
-            docker push $IMAGE:${GITHUB_REF_NAME}
-          fi
-          echo "Published $IMAGE:latest" >> $GITHUB_STEP_SUMMARY
+          TAGS="$IMAGE:latest,$IMAGE:${{ github.sha }}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAGS="$TAGS,$IMAGE:${GITHUB_REF_NAME}"; fi
+          echo "image=$IMAGE" >> $GITHUB_OUTPUT
+          echo "tags=$TAGS" >> $GITHUB_OUTPUT
+
+      - name: Build for smoke test (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: smoke-test:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: docker run --rm smoke-test:latest python -c "import app; assert app.LOCAL_MODE; print('local mode OK')"
+
+      - name: Build and push (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: echo "Published ${{ steps.meta.outputs.image }}:latest (linux/amd64, linux/arm64)" >> $GITHUB_STEP_SUMMARY

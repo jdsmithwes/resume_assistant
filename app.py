@@ -872,6 +872,22 @@ docker run -p 7860:7860 -e ANTHROPIC_API_KEY=your-key -v jams-resumes:/data ghcr
 3. Open http://localhost:7860. No account needed: your resumes are saved on your own computer.
 
 Prefer the code? Clone or download it from the [GitHub repo]({REPO_URL}) - setup steps are in its README."""
+GUIDE_URL = f"{REPO_URL}/blob/main/docs/run-your-own-copy.md"
+OWN_NEW, OWN_PRO = "🌱 I'm new to this", "🧑‍💻 I've used Docker before"
+OWN_COPY_NEW_MD = f"""No coding needed - about 20 minutes the first time, then two clicks to start it.
+You'll need a computer (Mac or Windows) and a payment card for your own Claude account.
+
+1. **Get a Claude key.** Sign up at [console.anthropic.com](https://console.anthropic.com), add a little
+   credit under **Billing**, set a **monthly spend limit** so it can never cost more than you choose, then
+   **API keys → Create key** and copy it. Keep it private, like a password.
+2. **Install Docker Desktop** (free) from [docker.com](https://www.docker.com/products/docker-desktop/),
+   open it, skip signing in, and wait for **Engine running**.
+3. **Start the tool.** Open Terminal (Mac) or PowerShell (Windows), paste one line with your key in it,
+   and press Enter. The guide gives you the exact line.
+4. **Use it** at http://localhost:7860 - your resumes are saved on your own computer.
+
+👉 **[Open the step-by-step guide with screenshots]({GUIDE_URL})** - every click explained, plus what to do
+if something goes wrong."""
 ASSETS = Path(__file__).parent / "assets"
 _avatar_b64 = base64.b64encode((ASSETS / "jam_avatar.png").read_bytes()).decode()
 AVATAR_SRC = f"data:image/png;base64,{_avatar_b64}"
@@ -950,7 +966,12 @@ with gr.Blocks(title=APP_NAME) as demo:
         device_pick = gr.Radio(["📱 Cell phone", "💻 Computer"], label="I'm on a...", elem_classes="device-pick")
         with gr.Accordion("🛠️ Run your own copy (free, open source, bring your own Claude key)", open=False,
                           visible=not LOCAL_MODE):
-            gr.Markdown(OWN_COPY_MD)
+            own_level = gr.Radio([OWN_NEW, OWN_PRO], value=OWN_NEW, label="Which instructions fit you?",
+                                 elem_classes="device-pick")
+            own_new_md = gr.Markdown(OWN_COPY_NEW_MD)
+            own_pro_md = gr.Markdown(OWN_COPY_MD, visible=False)
+            own_level.change(lambda c: (gr.update(visible=c == OWN_NEW), gr.update(visible=c == OWN_PRO)),
+                             [own_level], [own_new_md, own_pro_md])
 
     with gr.Column(visible=False, elem_classes="phone-ui") as main_app:
         gr.HTML(HEADER_HTML)

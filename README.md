@@ -4,9 +4,14 @@ Builds ATS-friendly, industry-standard resumes from typed, spoken, or photograph
 tailored to a job description, exported as **PDF** and **Word (.docx)**.
 
 **Try it:** the [hosted version](https://d2y2udmwaby851.cloudfront.net) is free to use with a daily limit. Want unlimited use? Run your own copy
-with your own Claude API key - it takes about five minutes.
+with your own Claude API key - see [Run your own copy](#run-your-own-copy) (there's a
+[beginner's guide](docs/run-your-own-copy.md) too).
 
 ## Run your own copy
+
+| Never done this before? | Comfortable with Docker or Python? |
+|---|---|
+| 👉 **[Step-by-step guide with screenshots](docs/run-your-own-copy.md)**: no coding, about 20 minutes, every click explained | Use the short instructions below |
 
 You pay Anthropic directly for your own usage (set a monthly spend limit in the console), and nothing
 depends on the hosted site. No AWS account is needed: your own copy runs in **single-user mode** - no
@@ -22,6 +27,7 @@ docker run -p 7860:7860 -e ANTHROPIC_API_KEY=your-key -v jams-resumes:/data ghcr
 ```
 
 Open http://localhost:7860. The `jams-resumes` volume keeps your saved resumes between runs.
+The image is published for both `linux/amd64` and `linux/arm64` (Apple Silicon).
 
 **2b. From the code** (Python 3.11):
 
