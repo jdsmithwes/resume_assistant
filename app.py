@@ -6,16 +6,18 @@ Run:  .venv/bin/python app.py   then open http://127.0.0.1:7860
 from __future__ import annotations
 
 import base64
+import functools
 import os
 import tempfile
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 
 import anthropic
 import gradio as gr
 
-from resume_ai import accounts, ats, llm, render, speech, storage
-from resume_ai.schemas import JobAnalysis, ResumeDraft
+from resume_ai import accounts, ats, intake, llm, render, speech, storage
+from resume_ai.schemas import JobAnalysis, ResumeDraft, ResumeReview
 
 OUT_DIR = Path(tempfile.gettempdir()) / "resume_builder_out"
 OUT_DIR.mkdir(exist_ok=True)
@@ -250,9 +252,10 @@ ACCOUNTS_ON = accounts.enabled() and storage.enabled()
 def _soft(fn, n_outputs):
     """Show account/save errors as a pop-up warning and leave the form as it was.
     (Raising gr.Error would blank every output component with an 'Error' badge.)"""
-    def wrapper(*args):
+    @functools.wraps(fn)   # keeps fn's signature, so Gradio still injects gr.Progress
+    def wrapper(*args, **kwargs):
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except gr.Error as e:
             gr.Warning(e.message)
             if n_outputs == 0:
@@ -271,7 +274,8 @@ def _session_choices(user):
         raise gr.Error(f"Couldn't load your saved sessions: {_friendly(e)}")
     choices = []
     for m in metas:
-        bits = [m.get("title", "Untitled")]
+        icon = {"original": "📄 Original: ", "improved": "✨ Improved: "}.get(m.get("kind"), "")
+        bits = [icon + m.get("title", "Untitled")]
         if m.get("job"):
             bits.append(m["job"])
         if m.get("score") is not None:
@@ -282,12 +286,26 @@ def _session_choices(user):
 
 
 def _signed_in_outputs(user, note=""):
-    """Outputs for: user_state, saved_login, acct_status, signed_out_col, signed_in_col, sessions_dd, password."""
+    """Outputs for: user_state, saved_login, acct_status, signed_out_col, signed_in_col, sessions_dd, password,
+    review_locked, review_col, rv_industry, rv_years."""
     if user is None:
         return (None, "", note or "Not signed in. Sign in to save resumes and open them on any later visit.",
-                gr.update(visible=True), gr.update(visible=False), gr.update(choices=[], value=None), "")
+                gr.update(visible=True), gr.update(visible=False), gr.update(choices=[], value=None), "",
+                gr.update(visible=True), gr.update(visible=False), gr.skip(), gr.skip())
     return (user, user.refresh_token, f"Signed in as **{user.email}**. {note}".strip(),
-            gr.update(visible=False), gr.update(visible=True), _session_choices(user), "")
+            gr.update(visible=False), gr.update(visible=True), _session_choices(user), "",
+            gr.update(visible=False), gr.update(visible=True), *_profile_prefill(user))
+
+
+def _profile_prefill(user):
+    """Record the sign-in on the profile and pre-fill the review form with what they told us last time."""
+    try:
+        storage.update_profile(user.user_id, email=user.email, last_sign_in=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        prof = storage.get_profile(user.user_id)
+    except Exception:  # noqa: BLE001 - a profile hiccup must never block signing in
+        traceback.print_exc()
+        return gr.skip(), gr.skip()
+    return (prof.get("industry") or gr.skip()), (prof.get("years") or gr.skip())
 
 
 def on_sign_in(email, password):
@@ -386,6 +404,8 @@ def on_open(user, session_id):
         raise gr.Error("Pick a saved session.")
     try:
         s = storage.load_session(user.user_id, session_id)
+        if s.get("kind") == "original":
+            return _open_original(user, session_id, s)
         base = render.safe_filename(f"{s['draft'].resume.contact.full_name}_Resume")
         docx_p, pdf_p = storage.download_files(user.user_id, session_id, OUT_DIR, base)
     except Exception as e:  # noqa: BLE001
@@ -399,6 +419,21 @@ def on_open(user, session_id):
             session_id, s["background"], s["jd"], s["preferences"], [], *blanks)
 
 
+def _open_original(user, session_id, s):
+    """An uploaded resume: show its text, hand back the file, and load the text as background."""
+    path = storage.download_original(user.user_id, session_id, OUT_DIR, s.get("file_name") or "original",
+                                     s.get("file_ext") or Path(s.get("file_name", "")).suffix.lower())
+    is_docx = path.lower().endswith(".docx")
+    preview_md = (f"### 📄 Your uploaded resume\n*{s.get('industry', '')} · {s.get('years', '')}*\n\n"
+                  "Its text is now on tab 1 - click **✨ Generate resume** to build a tailored version from it, "
+                  "or use **📄 Review my resume** for an industry review.\n\n---\n\n"
+                  + s["text"].replace("\n", "  \n"))
+    gr.Info("Original opened - its text is on tab 1.")
+    blanks = [""] * len(PHONE_FIELD_LABELS)
+    return (None, None, preview_md, "", [], "", path if is_docx else None, None if is_docx else path,
+            None, s["text"], "", "", [], *blanks)
+
+
 def on_delete(user, session_id, current_session_id):
     if user is None or not session_id:
         raise gr.Error("Pick a saved session.")
@@ -408,6 +443,137 @@ def on_delete(user, session_id, current_session_id):
         raise gr.Error(f"Couldn't delete: {_friendly(e)}")
     gr.Info("Session deleted.")
     return _session_choices(user), (None if session_id == current_session_id else current_session_id)
+
+
+# ---------------------------------------------------------------------------
+# Review an existing resume
+# ---------------------------------------------------------------------------
+INDUSTRIES = ["Technology / Software", "Data & Analytics", "Finance & Banking", "Accounting", "Insurance",
+              "Healthcare & Nursing", "Pharma & Life Sciences", "Marketing & Advertising",
+              "Sales & Business Development", "Customer Success & Support", "Human Resources", "Legal",
+              "Education", "Engineering", "Manufacturing & Operations", "Supply Chain & Logistics",
+              "Construction & Trades", "Retail & Hospitality", "Government & Public Sector", "Nonprofit",
+              "Creative & Design", "Media & Communications", "Real Estate"]
+YEARS = ["Less than 1 year", "1-2 years", "3-5 years", "6-9 years", "10-14 years", "15+ years"]
+_PRIORITY_ICON = {"High": "🔴 High", "Medium": "🟠 Medium", "Low": "🟢 Low"}
+
+
+def _review_markdown(review: ResumeReview, before: dict, after: dict, basis: str, notes: list[str]) -> str:
+    md = [f"## ATS readiness: {before['score']}% → **{after['score']}%**",
+          f"*Keyword coverage for {basis}, scored the same way for both versions.*", "",
+          review.overall_assessment, "", "### ✅ What's already working"]
+    md += [f"- {x}" for x in review.strengths]
+    md += ["", "### 🛠️ What we fixed", "", "| Priority | Area | What we found | What we changed |",
+           "|---|---|---|---|"]
+    cell = lambda t: t.replace("|", "/").replace("\n", " ")  # noqa: E731
+    md += [f"| {_PRIORITY_ICON[i.priority]} | {i.area} | {cell(i.finding)} | {cell(i.fix_applied)} |"
+           for i in review.issues]
+    if after["missing_required"]:
+        md += ["", "**Commonly screened keywords still missing:** " + ", ".join(after["missing_required"])
+               + "  \nAdd them only if you genuinely have that experience."]
+    if review.gaps_and_questions:
+        md += ["", "### 💡 Worth adding (only if true)"] + [f"- {g}" for g in review.gaps_and_questions]
+    if notes:
+        md += ["", "<details><summary>File checks</summary>", ""] + [f"- {n}" for n in notes] + ["", "</details>"]
+    return "\n".join(md)
+
+
+def on_review(user, file, industry, years, target_role, tailor, jd_text, analysis, progress=gr.Progress()):
+    if user is None:
+        raise gr.Error("Sign in on the '👤 Account' tab first.")
+    if not file:
+        raise gr.Error("Upload your resume first.")
+    if not industry:
+        raise gr.Error("Pick your industry (or type your own).")
+    if not years:
+        raise gr.Error("Pick how long you've been in that industry.")
+    path = file if isinstance(file, str) else file.name
+    try:
+        progress(0.05, desc="Reading your resume...")
+        text, notes = intake.read_resume(path)
+    except ValueError as e:
+        raise gr.Error(str(e))
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(_friendly(e))
+
+    # Keep the original in the profile (once per unique file).
+    sha = intake.file_hash(path)
+    try:
+        existing = storage.find_original(user.user_id, sha)
+        if existing:
+            original_id, original_title = existing["session_id"], existing["title"]
+            saved_note = f"Your original **{original_title}** is already in your profile."
+        else:
+            original_title = Path(path).stem.replace("_", " ")[:80]
+            original_id = storage.save_original(user.user_id, title=original_title, file_path=path, text=text,
+                                                notes=notes, industry=industry, years=years, file_sha=sha)
+            saved_note = f"Your original **{original_title}** was saved to your profile."
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't save your original: {_friendly(e)}")
+
+    try:
+        storage.update_profile(user.user_id, industry=industry, years=years, target_role=(target_role or "").strip())
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+    use_job = bool(tailor and (analysis or (jd_text or "").strip()))
+    try:
+        if use_job and analysis is None:
+            progress(0.15, desc="Analyzing the job on tab 2...")
+            analysis = llm.analyze_job_description(jd_text)
+        progress(0.25, desc=f"Reviewing as a {industry} recruiter and rewriting (this can take a minute)...")
+        review = llm.review_resume(text, industry, years, target_role, "\n".join(notes),
+                                   jd_text if use_job else "", analysis if use_job else None)
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(_friendly(e))
+
+    progress(0.9, desc="Scoring and building files...")
+    if use_job:
+        kw, basis = analysis, f"the job on tab 2 ({analysis.job_title})"
+    else:
+        role = (target_role or "").strip() or f"{industry} professional"
+        kw = JobAnalysis(job_title=role, company="", seniority=years, keywords=review.industry_keywords,
+                         summary=f"Common ATS keywords for {role} with {years} in {industry}.")
+        basis = f"{role}, {industry}, {years}"
+    before = ats.score(text, kw)
+    after = ats.score(ats.resume_to_text(review.improved_resume), kw)
+
+    out = OUT_DIR / user.user_id / "review"
+    out.mkdir(parents=True, exist_ok=True)
+    base = render.safe_filename(f"{review.improved_resume.contact.full_name or 'Resume'}_Improved_Resume")
+    docx_p = str(render.to_docx(review.improved_resume, out / f"{base}.docx"))
+    pdf_p = str(render.to_pdf(review.improved_resume, out / f"{base}.pdf"))
+
+    state = {"review": review, "analysis": kw, "original_id": original_id, "original_title": original_title,
+             "industry": industry, "years": years, "text": text, "score": after["score"],
+             "docx": docx_p, "pdf": pdf_p}
+    return (_review_markdown(review, before, after, basis, notes),
+            render.to_markdown(review.improved_resume), docx_p, pdf_p,
+            gr.update(visible=True), saved_note, state, _session_choices(user))
+
+
+def on_save_improved(user, state):
+    if user is None or not state:
+        raise gr.Error("Run a review first.")
+    review: ResumeReview = state["review"]
+    draft = ResumeDraft(resume=review.improved_resume, gaps_and_questions=review.gaps_and_questions)
+    try:
+        storage.save_session(
+            user.user_id, title=f"{state['original_title']} (improved for {state['industry']})", draft=draft,
+            analysis=state["analysis"], background=state["text"], jd="", preferences="", score=state["score"],
+            docx_path=state["docx"], pdf_path=state["pdf"],
+            extra_meta={"kind": "improved", "original_id": state["original_id"], "industry": state["industry"],
+                        "years": state["years"]},
+            extra_body={"kind": "improved", "review": review.model_dump(mode="json")})
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't save: {_friendly(e)}")
+    gr.Info("Improved version saved.")
+    return (gr.update(visible=False), "✅ Saved. Your profile now has both your **original** and the **improved** "
+            "version - open either from the 👤 Account tab.", _session_choices(user))
+
+
+def on_skip_save():
+    return gr.update(visible=False), "Not saved. Your original stays in your profile, and you can still download the improved files above."
 
 
 # ---------------------------------------------------------------------------
@@ -509,6 +675,7 @@ with gr.Blocks(title=APP_NAME) as demo:
     draft_state = gr.State(None)
     device_state = gr.State("computer")
     user_state = gr.State(None)          # accounts.User, server-side only
+    review_state = gr.State(None)        # last review result, until saved or skipped
     session_id_state = gr.State(None)    # saved session currently open/last saved
     # Refresh token kept (encrypted) in this browser's localStorage so a later
     # visit signs straight back in, for up to 30 days.
@@ -613,6 +780,37 @@ with gr.Blocks(title=APP_NAME) as demo:
                         save_btn = gr.Button("💾 Save", variant="primary")
                         save_new_btn = gr.Button("Save as a new copy")
 
+            # ---- Review an existing resume (signed-in users) ---------------
+            with gr.Tab("📄 Review my resume", visible=ACCOUNTS_ON):
+                gr.Markdown("**What to provide:** your current resume (PDF, Word, a photo or text), your industry and "
+                            "how long you've worked in it. We'll review it like a recruiter in your field, fix what "
+                            "trips up ATS screening software, and show you exactly what changed. Your original is "
+                            "kept in your profile; you choose whether to save the improved version too.",
+                            elem_classes="tab-help")
+                review_locked = gr.Markdown("🔒 **Sign in on the 👤 Account tab** to upload and review your resume.")
+                with gr.Column(visible=False) as review_col:
+                    rv_file = gr.File(label="Your current resume", file_types=intake.ACCEPTED, type="filepath")
+                    with gr.Row():
+                        rv_industry = gr.Dropdown(INDUSTRIES, label="What industry are you in?", allow_custom_value=True,
+                                                  info="Pick one, or type your own.")
+                        rv_years = gr.Dropdown(YEARS, label="How long have you been in it?")
+                    rv_role = gr.Textbox(label="Role you're aiming for (optional)", elem_classes="kb-words",
+                                         placeholder="e.g. Senior Financial Analyst")
+                    rv_tailor = gr.Checkbox(label="Also tailor it to the job on '2 · Target job' (if you added one)")
+                    rv_btn = gr.Button("🔎 Review & enhance", variant="primary", size="lg")
+                    rv_saved_note = gr.Markdown()
+                    with gr.Group(visible=False) as rv_save_group:
+                        gr.Markdown("### Save the improved version to your profile alongside your original?")
+                        with gr.Row():
+                            rv_yes = gr.Button("Yes, save it", variant="primary")
+                            rv_no = gr.Button("No thanks")
+                    rv_review_md = gr.Markdown()
+                    with gr.Row():
+                        rv_docx = gr.File(label="Improved resume (.docx)")
+                        rv_pdf = gr.File(label="Improved resume (PDF)")
+                    with gr.Accordion("Preview the improved resume", open=False):
+                        rv_preview = gr.Markdown()
+
             # ---- Tab 4 -----------------------------------------------------
             with gr.Tab("👤 Account", visible=ACCOUNTS_ON):
                 acct_status = gr.Markdown("Not signed in. Sign in to save resumes and open them on any later visit.")
@@ -664,7 +862,8 @@ with gr.Blocks(title=APP_NAME) as demo:
                                  draft_state, *PHONE_FIELDS], outs)
 
     # ---- Accounts --------------------------------------------------------------
-    login_outs = [user_state, saved_login, acct_status, signed_out_col, signed_in_col, sessions_dd, acct_pw]
+    login_outs = [user_state, saved_login, acct_status, signed_out_col, signed_in_col, sessions_dd, acct_pw,
+                  review_locked, review_col, rv_industry, rv_years]
     L = len(login_outs)
     demo.load(on_restore_login, [saved_login], login_outs)
     sign_in_btn.click(_soft(on_sign_in, L), [acct_email, acct_pw], login_outs)
@@ -683,6 +882,10 @@ with gr.Blocks(title=APP_NAME) as demo:
     open_outs = [*outs, session_id_state, background, jd, prefs, pref_picks, *PHONE_FIELDS]
     open_btn.click(_soft(on_open, len(open_outs)), [user_state, sessions_dd], open_outs)
     refresh_btn.click(_soft(_session_choices, 1), [user_state], [sessions_dd])
+    rv_btn.click(_soft(on_review, 8), [user_state, rv_file, rv_industry, rv_years, rv_role, rv_tailor, jd, analysis_state],
+                 [rv_review_md, rv_preview, rv_docx, rv_pdf, rv_save_group, rv_saved_note, review_state, sessions_dd])
+    rv_yes.click(_soft(on_save_improved, 3), [user_state, review_state], [rv_save_group, rv_saved_note, sessions_dd])
+    rv_no.click(on_skip_save, None, [rv_save_group, rv_saved_note])
     delete_btn.click(_soft(on_delete, 2), [user_state, sessions_dd, session_id_state], [sessions_dd, session_id_state])
 
 if __name__ == "__main__":

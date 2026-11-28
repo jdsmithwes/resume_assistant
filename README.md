@@ -21,6 +21,8 @@ cp .env.example .env        # then paste your ANTHROPIC_API_KEY into .env
 | Generate | Background + keywords + preferences | Claude writes a structured `Resume` (Pydantic) + honest "gaps & questions" |
 | Score | Generated resume vs. keywords | Deterministic regex match (with aliases), weighted required/preferred |
 | Export | `Resume` object | `python-docx` (single-column, ATS-safe) and `reportlab` PDF |
+| Review my resume (signed in) | Existing resume (PDF/DOCX/photo/text) + industry + years in it | File checks (tables, text boxes, header contact info) → Claude reviews like an industry recruiter and rewrites; before/after ATS score on industry keywords |
+| Accounts & sessions | Email + password | Amazon Cognito; profiles + session data in DynamoDB, files in S3 |
 
 The writer prompt forbids fabricating experience. Job keywords the candidate's input
 doesn't support are listed as gaps rather than invented.
@@ -32,8 +34,23 @@ doesn't support are listed as gaps rather than invented.
 - `resume_ai/ats.py` - keyword coverage score
 - `resume_ai/render.py` - DOCX / PDF / Markdown renderers
 - `resume_ai/speech.py` - local speech-to-text
+- `resume_ai/accounts.py` - Cognito sign-up / sign-in / reset / stay-signed-in
+- `resume_ai/storage.py` - profiles + sessions (DynamoDB) and files (S3)
+- `resume_ai/intake.py` - read uploaded resumes and flag ATS file problems
 
 ## Config (`.env`)
 - `RESUME_MODEL` - default `claude-opus-5-5`
 - `ENABLE_REFUSAL_FALLBACK` - server-side fallback model if a request is declined (default `true`)
 - `WHISPER_MODEL_SIZE` - `tiny.en` / `base.en` / `small.en` (bigger = more accurate, slower)
+- Accounts (optional; all blank = accounts off): `AWS_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID`,
+  `RESUME_BUCKET` (S3 files), `DATA_TABLE` (DynamoDB; blank = keep records as JSON in S3), `APP_SECRET`
+
+## Data model (DynamoDB table, one partition per user)
+
+| pk | sk | Holds |
+|---|---|---|
+| `USER#<cognito sub>` | `PROFILE` | email, industry, years, target role, timestamps |
+| `USER#<cognito sub>` | `SESSION#<id>` | kind (generated / original / improved), title, score, saved_at, resume JSON |
+
+Local index `by_saved_at` lists a user's sessions newest first. Files live in S3 under
+`users/<sub>/sessions/<id>/`.

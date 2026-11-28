@@ -13,7 +13,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
 
-from .schemas import JobAnalysis, ResumeDraft
+from .schemas import JobAnalysis, ResumeDraft, ResumeReview
 
 load_dotenv()
 
@@ -161,4 +161,54 @@ def write_resume(
         "job_context": _job_context(jd_text, analysis),
         "preferences": preferences or "None.",
         "revision_block": revision_block,
+    })
+
+
+# ---------------------------------------------------------------------------
+# 4. Existing resume -> industry review + ATS-optimized rewrite
+# ---------------------------------------------------------------------------
+_REVIEW_SYSTEM = _WRITER_SYSTEM + """
+
+You are now REVIEWING a resume the candidate already has, then producing an improved version.
+
+Review it the way an experienced recruiter in the candidate's industry and an ATS parser would:
+- ATS parsing: tables, columns, text boxes, headers/footers holding contact info, graphics, unusual
+  section names, non-standard date formats, missing contact details, file format problems.
+- Keywords: industry and role terms a recruiter would search for at this experience level; skills
+  only listed in a skills block but never shown in context.
+- Impact: duty-style bullets ("Responsible for...") vs achievement bullets; missing scope and results.
+- Length and focus appropriate for the stated years of experience; outdated or irrelevant content
+  (e.g. objective statements, high-school details for experienced candidates, "References available").
+- Industry conventions (e.g. licenses/certifications placement in healthcare, publications in
+  academia, portfolio links in creative fields, clearance in government work).
+
+Then write `improved_resume` fixing every issue you can WITHOUT inventing anything: rephrase, reorder,
+standardize headings and dates, move skills into context, tighten wording, and use the industry's
+standard terminology for things the candidate clearly did. Keep every employer, title, date, degree
+and number exactly as given. If a fix needs facts you don't have, say so in `fix_applied` and add a
+question to `gaps_and_questions`."""
+
+_REVIEW_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", _REVIEW_SYSTEM),
+    ("human",
+     "<industry>{industry}</industry>\n<years_in_industry>{years}</years_in_industry>\n"
+     "<target_role>{target_role}</target_role>\n\n"
+     "<file_notes>\n{file_notes}\n</file_notes>\n\n"
+     "<original_resume>\n{resume_text}\n</original_resume>\n\n"
+     "<target_job>\n{job_context}\n</target_job>\n\n"
+     "Review the original resume and write the improved version."),
+])
+
+
+def review_resume(resume_text: str, industry: str, years: str, target_role: str = "", file_notes: str = "",
+                  jd_text: str = "", analysis: JobAnalysis | None = None) -> ResumeReview:
+    llm = get_llm("high", max_tokens=32000)
+    chain = _REVIEW_PROMPT | llm.with_structured_output(ResumeReview, method="json_schema")
+    return chain.invoke({
+        "industry": industry, "years": years,
+        "target_role": target_role or "Not stated - infer from the resume.",
+        "file_notes": file_notes or "None.",
+        "resume_text": resume_text,
+        "job_context": (_job_context(jd_text, analysis) if (jd_text or analysis)
+                        else "None - optimize for the industry and target role in general."),
     })

@@ -86,3 +86,27 @@ class ResumeDraft(BaseModel):
             "phrased as questions/suggestions so they can add real evidence (never fabricate)."
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Existing-resume review
+# ---------------------------------------------------------------------------
+class ReviewIssue(BaseModel):
+    area: Literal["ATS parsing", "Keywords", "Impact & metrics", "Formatting", "Length", "Content", "Industry conventions"]
+    priority: Literal["High", "Medium", "Low"]
+    finding: str = Field(description="What is wrong in the ORIGINAL resume, specific and concrete.")
+    fix_applied: str = Field(description="What the improved version changed to fix it. If it can't be fixed without "
+                                         "facts the candidate hasn't given, say so and add a gaps_and_questions entry.")
+
+
+class ResumeReview(BaseModel):
+    overall_assessment: str = Field(description="2-3 sentences: how this resume would fare with ATS and recruiters in this industry today.")
+    strengths: list[str] = Field(description="2-5 things the original already does well.")
+    issues: list[ReviewIssue] = Field(description="Most important first. Usually 5-12.")
+    industry_keywords: list[Keyword] = Field(
+        description="15-30 keywords ATS systems and recruiters commonly screen for in this industry, at this "
+                    "experience level and target role. Used to score the original vs the improved resume.")
+    improved_resume: Resume = Field(description="The enhanced resume. Only facts present in the original.")
+    gaps_and_questions: list[str] = Field(
+        description="Things that would strengthen the resume but need real information from the candidate "
+                    "(missing metrics, dates, common industry skills not shown). Never fabricate these.")

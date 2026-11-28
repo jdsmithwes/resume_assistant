@@ -1,14 +1,25 @@
-"""Saved resume sessions in S3.
+"""User profiles and saved resume sessions.
 
-Layout, one folder per Cognito user id (`sub`):
+Files always live in S3, one folder per Cognito user id (`sub`):
 
-    users/<user_id>/sessions/<session_id>/meta.json     title, timestamps, job, score
-    users/<user_id>/sessions/<session_id>/session.json  draft + analysis + the inputs
     users/<user_id>/sessions/<session_id>/resume.docx
     users/<user_id>/sessions/<session_id>/resume.pdf
+    users/<user_id>/sessions/<session_id>/original.<ext>   uploaded resumes (kind="original")
 
-The user id always comes from a Cognito-verified sign-in (see accounts.py), never
-from the browser, so one user can't read another user's folder.
+Everything else (profile, session list, resume data) lives in DynamoDB when DATA_TABLE is
+set - one table, one partition per user:
+
+    pk = USER#<user_id>   sk = PROFILE              email, industry, years, timestamps
+    pk = USER#<user_id>   sk = SESSION#<session_id> title, kind, score, saved_at, ... + body (JSON)
+    LSI by_saved_at (pk, saved_at)                  -> "my sessions, newest first" in one query
+
+Without DATA_TABLE it falls back to JSON files in S3 (meta.json / session.json / profile.json).
+
+Session "kind": "generated" (built in the app), "original" (an uploaded resume as-is) or
+"improved" (the reviewed/enhanced version of an uploaded original).
+
+The user id always comes from a Cognito-verified sign-in (see accounts.py), never from the
+browser, so one user can't read another user's data.
 """
 
 from __future__ import annotations
@@ -18,6 +29,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import boto3
@@ -25,14 +37,36 @@ import boto3
 from .schemas import JobAnalysis, ResumeDraft
 
 _ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+_MAX_BODY = 350_000          # DynamoDB items max out at 400 KB; leave headroom for attributes
+_META_FIELDS = ("session_id", "kind", "title", "job", "score", "saved_at", "industry", "years",
+                "original_id", "file_sha", "file_ext")
+_CTYPES = {".pdf": "application/pdf", ".txt": "text/plain", ".png": "image/png", ".jpg": "image/jpeg",
+           ".jpeg": "image/jpeg", ".webp": "image/webp",
+           ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
 
 
 def enabled() -> bool:
     return bool(os.getenv("RESUME_BUCKET"))
 
 
+def using_dynamodb() -> bool:
+    return bool(os.getenv("DATA_TABLE"))
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _region() -> str:
+    return os.getenv("AWS_REGION", "us-east-1")
+
+
 def _s3():
-    return boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1"))
+    return boto3.client("s3", region_name=_region())
+
+
+def _table():
+    return boto3.resource("dynamodb", region_name=_region()).Table(os.environ["DATA_TABLE"])
 
 
 def _bucket() -> str:
@@ -42,46 +76,60 @@ def _bucket() -> str:
     return b
 
 
-def _prefix(user_id: str, session_id: str | None = None) -> str:
+def _check(user_id: str, session_id: str | None = None) -> None:
     if not _ID.match(user_id or "") or (session_id is not None and not _ID.match(session_id)):
         raise ValueError("Invalid id.")
+
+
+def _prefix(user_id: str, session_id: str | None = None) -> str:
+    _check(user_id, session_id)
     p = f"users/{user_id}/sessions/"
     return p + f"{session_id}/" if session_id else p
 
 
-def save_session(user_id: str, *, title: str, draft: ResumeDraft, analysis: JobAnalysis | None,
-                 background: str, jd: str, preferences: str, score: int | None,
-                 docx_path: str, pdf_path: str, session_id: str | None = None) -> str:
-    """Create a session, or overwrite `session_id` if given. Returns the session id."""
-    s3, bucket = _s3(), _bucket()
-    session_id = session_id or uuid.uuid4().hex
-    p = _prefix(user_id, session_id)
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    meta = {
-        "session_id": session_id,
-        "title": (title or "").strip()[:120] or draft.resume.headline[:120] or "Untitled resume",
-        "job": (f"{analysis.job_title} · {analysis.company}" if analysis and analysis.company
-                else analysis.job_title if analysis else ""),
-        "score": score,
-        "saved_at": now,
-    }
-    body = {
-        "draft": draft.model_dump(mode="json"),
-        "analysis": analysis.model_dump(mode="json") if analysis else None,
-        "background": background, "jd": jd, "preferences": preferences,
-    }
-    put = lambda key, data, ctype: s3.put_object(Bucket=bucket, Key=p + key, Body=data, ContentType=ctype,  # noqa: E731
-                                                 ServerSideEncryption="AES256")
-    put("session.json", json.dumps(body).encode(), "application/json")
-    put("resume.docx", Path(docx_path).read_bytes(),
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-    put("resume.pdf", Path(pdf_path).read_bytes(), "application/pdf")
-    put("meta.json", json.dumps(meta).encode(), "application/json")  # last: a listed session is complete
-    return session_id
+def _put_file(key: str, data: bytes, ctype: str) -> None:
+    _s3().put_object(Bucket=_bucket(), Key=key, Body=data, ContentType=ctype, ServerSideEncryption="AES256")
 
 
-def list_sessions(user_id: str) -> list[dict]:
-    """Newest first."""
+def _plain(v):
+    """DynamoDB returns numbers as Decimal; hand back ints/floats."""
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    return v
+
+
+# ---------------------------------------------------------------------------
+# Record store: DynamoDB, or JSON files in S3 as a fallback
+# ---------------------------------------------------------------------------
+def _record_put(user_id: str, meta: dict, body: dict) -> None:
+    sid = meta["session_id"]
+    body_json = json.dumps(body)
+    if using_dynamodb():
+        if len(body_json.encode()) > _MAX_BODY:
+            raise ValueError("This resume is too large to save.")
+        item = {"pk": f"USER#{user_id}", "sk": f"SESSION#{sid}", "body": body_json,
+                **{k: v for k, v in meta.items() if v is not None and v != ""}}
+        _table().put_item(Item=item)
+    else:
+        p = _prefix(user_id, sid)
+        _put_file(p + "session.json", body_json.encode(), "application/json")
+        _put_file(p + "meta.json", json.dumps(meta).encode(), "application/json")  # last: listed = complete
+
+
+def _record_list(user_id: str) -> list[dict]:
+    """Newest first, metadata only."""
+    _check(user_id)
+    if using_dynamodb():
+        from boto3.dynamodb.conditions import Key
+        items, kwargs = [], {"IndexName": "by_saved_at", "ScanIndexForward": False,
+                             "KeyConditionExpression": Key("pk").eq(f"USER#{user_id}")}
+        while True:
+            r = _table().query(**kwargs)
+            items += r["Items"]
+            if "LastEvaluatedKey" not in r:
+                break
+            kwargs["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+        return [{k: _plain(i.get(k)) for k in _META_FIELDS if k in i} for i in items]
     s3, bucket = _s3(), _bucket()
     keys = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=_prefix(user_id)):
@@ -90,15 +138,141 @@ def list_sessions(user_id: str) -> list[dict]:
     return sorted(metas, key=lambda m: m.get("saved_at", ""), reverse=True)
 
 
+def _record_get(user_id: str, session_id: str) -> tuple[dict, dict]:
+    """(meta, body)."""
+    _check(user_id, session_id)
+    if using_dynamodb():
+        item = _table().get_item(Key={"pk": f"USER#{user_id}", "sk": f"SESSION#{session_id}"}).get("Item")
+        if not item:
+            raise KeyError("That session no longer exists.")
+        return {k: _plain(item.get(k)) for k in _META_FIELDS if k in item}, json.loads(item["body"])
+    p, s3, bucket = _prefix(user_id, session_id), _s3(), _bucket()
+    meta = json.loads(s3.get_object(Bucket=bucket, Key=p + "meta.json")["Body"].read())
+    body = json.loads(s3.get_object(Bucket=bucket, Key=p + "session.json")["Body"].read())
+    return meta, body
+
+
+def _record_delete(user_id: str, session_id: str) -> None:
+    _check(user_id, session_id)
+    if using_dynamodb():
+        _table().delete_item(Key={"pk": f"USER#{user_id}", "sk": f"SESSION#{session_id}"})
+
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+def get_profile(user_id: str) -> dict:
+    _check(user_id)
+    if using_dynamodb():
+        item = _table().get_item(Key={"pk": f"USER#{user_id}", "sk": "PROFILE"}).get("Item") or {}
+        return {k: _plain(v) for k, v in item.items() if k not in ("pk", "sk")}
+    try:
+        obj = _s3().get_object(Bucket=_bucket(), Key=f"users/{user_id}/profile.json")
+        return json.loads(obj["Body"].read())
+    except _s3().exceptions.NoSuchKey:
+        return {}
+
+
+def update_profile(user_id: str, **fields) -> None:
+    """Set the given fields (empty values are skipped); records created_at the first time."""
+    _check(user_id)
+    fields = {k: v for k, v in fields.items() if v not in (None, "")}
+    now = _now()
+    if using_dynamodb():
+        names = {f"#{k}": k for k in fields} | {"#u": "updated_at", "#c": "created_at"}
+        values = {f":{k}": v for k, v in fields.items()} | {":now": now}
+        sets = [f"#{k} = :{k}" for k in fields] + ["#u = :now", "#c = if_not_exists(#c, :now)"]
+        _table().update_item(Key={"pk": f"USER#{user_id}", "sk": "PROFILE"},
+                             UpdateExpression="SET " + ", ".join(sets),
+                             ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+        return
+    profile = get_profile(user_id)
+    profile = {"created_at": now, **profile, **fields, "updated_at": now}
+    _put_file(f"users/{user_id}/profile.json", json.dumps(profile).encode(), "application/json")
+
+
+# ---------------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------------
+def save_session(user_id: str, *, title: str, draft: ResumeDraft, analysis: JobAnalysis | None,
+                 background: str, jd: str, preferences: str, score: int | None,
+                 docx_path: str, pdf_path: str, session_id: str | None = None,
+                 extra_meta: dict | None = None, extra_body: dict | None = None) -> str:
+    """Create a session, or overwrite `session_id` if given. Returns the session id."""
+    session_id = session_id or uuid.uuid4().hex
+    p = _prefix(user_id, session_id)
+    meta = {
+        "session_id": session_id,
+        "title": (title or "").strip()[:120] or draft.resume.headline[:120] or "Untitled resume",
+        "job": (f"{analysis.job_title} · {analysis.company}" if analysis and analysis.company
+                else analysis.job_title if analysis else ""),
+        "score": score,
+        "saved_at": _now(),
+        "kind": "generated",
+        **(extra_meta or {}),
+    }
+    body = {
+        **(extra_body or {}),
+        "draft": draft.model_dump(mode="json"),
+        "analysis": analysis.model_dump(mode="json") if analysis else None,
+        "background": background, "jd": jd, "preferences": preferences,
+    }
+    _put_file(p + "resume.docx", Path(docx_path).read_bytes(), _CTYPES[".docx"])
+    _put_file(p + "resume.pdf", Path(pdf_path).read_bytes(), _CTYPES[".pdf"])
+    _record_put(user_id, meta, body)  # last: a listed session always has its files
+    return session_id
+
+
+def save_original(user_id: str, *, title: str, file_path: str, text: str, notes: list[str],
+                  industry: str, years: str, file_sha: str) -> str:
+    """Store an uploaded resume exactly as uploaded, plus its extracted text."""
+    session_id = uuid.uuid4().hex
+    p = _prefix(user_id, session_id)
+    ext = Path(file_path).suffix.lower()
+    if ext not in _CTYPES:
+        raise ValueError("Unsupported file type.")
+    meta = {"session_id": session_id, "kind": "original", "title": (title or "My resume").strip()[:120],
+            "job": "", "score": None, "industry": industry, "years": years, "file_sha": file_sha,
+            "file_ext": ext, "saved_at": _now()}
+    body = {"kind": "original", "text": text, "notes": notes, "industry": industry, "years": years,
+            "file_name": Path(file_path).name}
+    _put_file(p + "original" + ext, Path(file_path).read_bytes(), _CTYPES[ext])
+    _record_put(user_id, meta, body)
+    return session_id
+
+
+def find_original(user_id: str, file_sha: str) -> dict | None:
+    """The saved original with this exact file content, if any (avoids duplicate uploads)."""
+    return next((m for m in list_sessions(user_id) if m.get("kind") == "original" and m.get("file_sha") == file_sha), None)
+
+
+def list_sessions(user_id: str) -> list[dict]:
+    """Newest first."""
+    return _record_list(user_id)
+
+
 def load_session(user_id: str, session_id: str) -> dict:
-    """Returns dict(draft=ResumeDraft, analysis=JobAnalysis|None, background, jd, preferences)."""
-    obj = _s3().get_object(Bucket=_bucket(), Key=_prefix(user_id, session_id) + "session.json")
-    d = json.loads(obj["Body"].read())
+    """Generated/improved: dict(kind, draft, analysis, background, jd, preferences, review).
+    Original: dict(kind="original", text, notes, industry, years, file_name, file_ext)."""
+    meta, d = _record_get(user_id, session_id)
+    if d.get("kind") == "original":
+        return {**d, "file_ext": meta.get("file_ext", "")}
     return {
+        "kind": d.get("kind", "generated"), "review": d.get("review"),
         "draft": ResumeDraft.model_validate(d["draft"]),
         "analysis": JobAnalysis.model_validate(d["analysis"]) if d.get("analysis") else None,
         "background": d.get("background", ""), "jd": d.get("jd", ""), "preferences": d.get("preferences", ""),
     }
+
+
+def download_original(user_id: str, session_id: str, out_dir: Path, file_name: str, file_ext: str) -> str:
+    if file_ext not in _CTYPES:
+        raise ValueError("Unsupported file type.")
+    dest_dir = Path(out_dir) / user_id / session_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / (Path(file_name).stem + file_ext)
+    _s3().download_file(_bucket(), _prefix(user_id, session_id) + "original" + file_ext, str(dest))
+    return str(dest)
 
 
 def download_files(user_id: str, session_id: str, out_dir: Path, base_name: str) -> tuple[str, str]:
@@ -115,7 +289,34 @@ def download_files(user_id: str, session_id: str, out_dir: Path, base_name: str)
 
 
 def delete_session(user_id: str, session_id: str) -> None:
-    """Delete current versions (the bucket keeps old versions for 30 days)."""
+    """Delete the record and its files (the bucket keeps old file versions for 30 days)."""
+    _record_delete(user_id, session_id)
     s3, bucket, p = _s3(), _bucket(), _prefix(user_id, session_id)
-    keys = [{"Key": p + k} for k in ("meta.json", "session.json", "resume.docx", "resume.pdf")]
-    s3.delete_objects(Bucket=bucket, Delete={"Objects": keys, "Quiet": True})
+    keys = [{"Key": o["Key"]} for o in s3.list_objects_v2(Bucket=bucket, Prefix=p).get("Contents", [])]
+    if keys:
+        s3.delete_objects(Bucket=bucket, Delete={"Objects": keys, "Quiet": True})
+
+
+# ---------------------------------------------------------------------------
+# One-off migration: S3 JSON records -> DynamoDB
+# ---------------------------------------------------------------------------
+def migrate_s3_records_to_dynamodb() -> list[str]:
+    """Copy every S3 meta.json/session.json/profile.json into DynamoDB. Idempotent. Leaves the S3 JSON in place."""
+    if not using_dynamodb():
+        raise RuntimeError("Set DATA_TABLE first.")
+    s3, bucket, done = _s3(), _bucket(), []
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix="users/"):
+        for o in page.get("Contents", []):
+            parts = o["Key"].split("/")
+            if parts[-1] == "meta.json" and len(parts) == 5:
+                user_id, sid = parts[1], parts[3]
+                meta = json.loads(s3.get_object(Bucket=bucket, Key=o["Key"])["Body"].read())
+                body = json.loads(s3.get_object(Bucket=bucket, Key=o["Key"][:-9] + "session.json")["Body"].read())
+                meta.setdefault("kind", body.get("kind", "generated"))
+                _record_put(user_id, meta, body)
+                done.append(f"session {sid}")
+            elif parts[-1] == "profile.json" and len(parts) == 3:
+                prof = json.loads(s3.get_object(Bucket=bucket, Key=o["Key"])["Body"].read())
+                update_profile(parts[1], **{k: v for k, v in prof.items() if k not in ("created_at", "updated_at")})
+                done.append(f"profile {parts[1][:8]}…")
+    return done
