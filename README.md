@@ -1,4 +1,4 @@
-# AI Resume Builder (LangChain + Claude + Gradio)
+# Jam's Resume Tool (LangChain + Claude + Gradio)
 
 Builds ATS-friendly, industry-standard resumes from typed, spoken, or photographed input,
 tailored to a job description, exported as **PDF** and **Word (.docx)**.

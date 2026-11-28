@@ -1,10 +1,11 @@
-"""AI Resume Builder - Gradio UI.
+"""Jam's Resume Tool - Gradio UI.
 
 Run:  .venv/bin/python app.py   then open http://127.0.0.1:7860
 """
 
 from __future__ import annotations
 
+import base64
 import os
 import tempfile
 import traceback
@@ -13,7 +14,7 @@ from pathlib import Path
 import anthropic
 import gradio as gr
 
-from resume_ai import ats, llm, render, speech
+from resume_ai import accounts, ats, llm, render, speech, storage
 from resume_ai.schemas import JobAnalysis, ResumeDraft
 
 OUT_DIR = Path(tempfile.gettempdir()) / "resume_builder_out"
@@ -195,6 +196,175 @@ def _finish(draft, analysis, background):
 
 
 # ---------------------------------------------------------------------------
+# Accounts & saved sessions
+# ---------------------------------------------------------------------------
+ACCOUNTS_ON = accounts.enabled() and storage.enabled()
+
+
+def _soft(fn, n_outputs):
+    """Show account/save errors as a pop-up warning and leave the form as it was.
+    (Raising gr.Error would blank every output component with an 'Error' badge.)"""
+    def wrapper(*args):
+        try:
+            return fn(*args)
+        except gr.Error as e:
+            gr.Warning(e.message)
+            if n_outputs == 0:
+                return None
+            nothing = gr.skip()
+            return nothing if n_outputs == 1 else (nothing,) * n_outputs
+    return wrapper
+
+
+def _session_choices(user):
+    if not user:
+        return gr.update(choices=[], value=None)
+    try:
+        metas = storage.list_sessions(user.user_id)
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't load your saved sessions: {_friendly(e)}")
+    choices = []
+    for m in metas:
+        bits = [m.get("title", "Untitled")]
+        if m.get("job"):
+            bits.append(m["job"])
+        if m.get("score") is not None:
+            bits.append(f"ATS {m['score']}%")
+        bits.append(m.get("saved_at", "")[:10])
+        choices.append((" — ".join(bits), m["session_id"]))
+    return gr.update(choices=choices, value=choices[0][1] if choices else None)
+
+
+def _signed_in_outputs(user, note=""):
+    """Outputs for: user_state, saved_login, acct_status, signed_out_col, signed_in_col, sessions_dd, password."""
+    if user is None:
+        return (None, "", note or "Not signed in. Sign in to save resumes and open them on any later visit.",
+                gr.update(visible=True), gr.update(visible=False), gr.update(choices=[], value=None), "")
+    return (user, user.refresh_token, f"Signed in as **{user.email}**. {note}".strip(),
+            gr.update(visible=False), gr.update(visible=True), _session_choices(user), "")
+
+
+def on_sign_in(email, password):
+    try:
+        user = accounts.sign_in(email, password)
+    except accounts.AccountError as e:
+        raise gr.Error(str(e))
+    return _signed_in_outputs(user)
+
+
+def on_restore_login(saved_refresh_token):
+    """Runs on page load: sign back in with the token saved in this browser."""
+    if not (ACCOUNTS_ON and saved_refresh_token):
+        return _signed_in_outputs(None)
+    try:
+        user = accounts.refresh(saved_refresh_token)
+    except accounts.AccountError:
+        return _signed_in_outputs(None, "Your saved sign-in expired. Please sign in again.")
+    return _signed_in_outputs(user, "(Welcome back.)")
+
+
+def on_sign_up(email, password):
+    try:
+        accounts.sign_up(email, password)
+    except accounts.AccountError as e:
+        raise gr.Error(str(e))
+    gr.Info("Account created. Check your email for a 6-digit code and enter it below.")
+    return gr.update(open=True)
+
+
+def on_confirm(email, code, password):
+    try:
+        accounts.confirm_sign_up(email, code)
+    except accounts.AccountError as e:
+        raise gr.Error(str(e))
+    if password:
+        return on_sign_in(email, password)
+    gr.Info("Email confirmed. You can sign in now.")
+    return _signed_in_outputs(None, "Email confirmed. Sign in to continue.")
+
+
+def on_resend(email):
+    try:
+        accounts.resend_code(email)
+    except accounts.AccountError as e:
+        raise gr.Error(str(e))
+    gr.Info("If that email has an unconfirmed account, a new code is on its way.")
+
+
+def on_forgot(email):
+    try:
+        accounts.forgot_password(email)
+    except accounts.AccountError as e:
+        raise gr.Error(str(e))
+    gr.Info("If that email has an account, a reset code is on its way.")
+
+
+def on_reset(email, code, new_password):
+    try:
+        accounts.confirm_forgot_password(email, code, new_password)
+    except accounts.AccountError as e:
+        raise gr.Error(str(e))
+    gr.Info("Password changed. Sign in with your new password.")
+    return ""
+
+
+def on_sign_out(user):
+    if user:
+        accounts.sign_out(user)
+    return (*_signed_in_outputs(None, "Signed out."), None)
+
+
+def on_save(user, session_id, as_new, title, draft, analysis, device, background, jd_text, preferences, pref_picks,
+            *phone_fields):
+    if user is None:
+        raise gr.Error("Sign in on the '👤 Account' tab to save resumes.")
+    if draft is None:
+        raise gr.Error("Generate a resume first.")
+    background = compose_background(device, background, *phone_fields)
+    score = ats.score(ats.resume_to_text(draft.resume), analysis)["score"] if analysis else None
+    docx_p, pdf_p = _export(draft)
+    try:
+        sid = storage.save_session(user.user_id, title=title, draft=draft, analysis=analysis, background=background,
+                                   jd=jd_text, preferences=_combine(pref_picks, preferences), score=score,
+                                   docx_path=docx_p, pdf_path=pdf_p, session_id=None if as_new else session_id)
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't save: {_friendly(e)}")
+    gr.Info("Saved to your sessions.")
+    return sid, _session_choices(user)
+
+
+def on_open(user, session_id):
+    if user is None:
+        raise gr.Error("Sign in first.")
+    if not session_id:
+        raise gr.Error("Pick a saved session.")
+    try:
+        s = storage.load_session(user.user_id, session_id)
+        base = render.safe_filename(f"{s['draft'].resume.contact.full_name}_Resume")
+        docx_p, pdf_p = storage.download_files(user.user_id, session_id, OUT_DIR, base)
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't open that session: {_friendly(e)}")
+    draft, analysis = s["draft"], s["analysis"]
+    score_md, score_rows = _ats_outputs(draft, analysis, s["background"])
+    gaps = "\n".join(f"- {g}" for g in draft.gaps_and_questions) or "_None — nice!_"
+    gr.Info("Session opened - see the '3 · Generate resume' tab.")
+    blanks = [""] * len(PHONE_FIELD_LABELS)   # saved background already includes the phone fields
+    return (draft, analysis, render.to_markdown(draft.resume), score_md, score_rows, gaps, docx_p, pdf_p,
+            session_id, s["background"], s["jd"], s["preferences"], [], *blanks)
+
+
+def on_delete(user, session_id, current_session_id):
+    if user is None or not session_id:
+        raise gr.Error("Pick a saved session.")
+    try:
+        storage.delete_session(user.user_id, session_id)
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't delete: {_friendly(e)}")
+    gr.Info("Session deleted.")
+    return _session_choices(user), (None if session_id == current_session_id else current_session_id)
+
+
+# ---------------------------------------------------------------------------
 # Layout
 # ---------------------------------------------------------------------------
 BG_PLACEHOLDER = """Type anything - it doesn't need to be polished. For example:
@@ -214,7 +384,10 @@ const KB = {"kb-email": {inputmode: "email", autocomplete: "email", autocapitali
             "kb-name":  {autocomplete: "name", autocapitalize: "words", enterkeyhint: "next"},
             "kb-city":  {autocomplete: "address-level2", autocapitalize: "words", enterkeyhint: "next"},
             "kb-words": {autocapitalize: "words", enterkeyhint: "next"},
-            "kb-text":  {autocapitalize: "sentences"}};
+            "kb-text":  {autocapitalize: "sentences"},
+            "kb-pw":    {autocomplete: "current-password", enterkeyhint: "go"},
+            "kb-newpw": {autocomplete: "new-password", enterkeyhint: "done"},
+            "kb-code":  {inputmode: "numeric", autocomplete: "one-time-code", enterkeyhint: "done"}};
 function applyKB() {
   for (const [cls, attrs] of Object.entries(KB))
     document.querySelectorAll("." + cls + " input, ." + cls + " textarea").forEach(el => {
@@ -235,19 +408,73 @@ PHONE_CSS = """
 }
 """
 
-with gr.Blocks(title="AI Resume Builder") as demo:
+APP_NAME = "Jam's Resume Tool"
+ASSETS = Path(__file__).parent / "assets"
+_avatar_b64 = base64.b64encode((ASSETS / "jam_avatar.png").read_bytes()).decode()
+AVATAR_SRC = f"data:image/png;base64,{_avatar_b64}"
+
+HERO_HTML = f"""
+<div class="jam-hero">
+  <div class="jam-avatar-wrap"><img class="jam-avatar" src="{AVATAR_SRC}" alt="Jam, illustrated"></div>
+  <div class="jam-hero-text">
+    <div class="jam-kicker">ATS-ready · built with Claude</div>
+    <h1>{APP_NAME}</h1>
+    <p>Turn your own words - typed, spoken, or snapped as a photo - into a clean, ATS-friendly
+       resume tailored to the job you want. Word and PDF, ready to send.</p>
+  </div>
+</div>"""
+
+HEADER_HTML = f"""
+<div class="jam-header">
+  <img src="{AVATAR_SRC}" alt="">
+  <span>{APP_NAME}</span>
+</div>"""
+
+BRAND_CSS = """
+.jam-hero { display:flex; align-items:center; gap:28px; padding:28px 32px; border-radius:24px;
+  background: radial-gradient(120% 140% at 0% 0%, #312e81 0%, #1e1b4b 45%, #500724 100%);
+  color:#fff; box-shadow: 0 20px 50px -20px rgba(79,70,229,.55); overflow:hidden; position:relative; }
+.jam-hero::after { content:""; position:absolute; inset:auto -60px -80px auto; width:260px; height:260px;
+  background: radial-gradient(circle, rgba(236,72,153,.45), transparent 65%); pointer-events:none; }
+.jam-avatar-wrap { flex:0 0 auto; animation: jam-float 6s ease-in-out infinite; }
+.jam-avatar { width:180px; height:180px; display:block; filter: drop-shadow(0 10px 30px rgba(236,72,153,.45)); }
+.jam-hero h1 { font-size: 2.6rem; line-height:1.05; margin:.15em 0 .3em; font-weight:800; letter-spacing:-.02em;
+  background: linear-gradient(90deg,#c7d2fe,#fbcfe8); -webkit-background-clip:text; background-clip:text; color:transparent; }
+.jam-hero p { color:#e0e7ff; font-size:1.05rem; margin:0; max-width:46ch; }
+.jam-kicker { display:inline-block; font-size:.78rem; letter-spacing:.08em; text-transform:uppercase;
+  color:#fbcfe8; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.15);
+  padding:4px 10px; border-radius:999px; }
+.jam-header { display:flex; align-items:center; gap:12px; font-weight:800; font-size:1.35rem; }
+.jam-header img { width:44px; height:44px; }
+@keyframes jam-float { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-8px) } }
+@media (prefers-reduced-motion: reduce) { .jam-avatar-wrap { animation:none } }
+@media (max-width: 640px) {
+  .jam-hero { flex-direction:column; text-align:center; padding:22px 18px; gap:14px; }
+  .jam-avatar { width:140px; height:140px; }
+  .jam-hero h1 { font-size: 2rem; }
+}
+"""
+
+with gr.Blocks(title=APP_NAME) as demo:
     analysis_state = gr.State(None)
     draft_state = gr.State(None)
     device_state = gr.State("computer")
+    user_state = gr.State(None)          # accounts.User, server-side only
+    session_id_state = gr.State(None)    # saved session currently open/last saved
+    # Refresh token kept (encrypted) in this browser's localStorage so a later
+    # visit signs straight back in, for up to 30 days.
+    saved_login = gr.BrowserState("", storage_key="resume_builder_login",
+                                  secret=os.getenv("APP_SECRET") or None)
 
-    gr.Markdown("# 📄 AI Resume Builder\nATS-friendly, industry-standard resumes from your own words — typed, spoken, or photographed. Powered by Claude via LangChain.")
 
     # ---- Welcome: ask which device ------------------------------------------
     with gr.Column(visible=True) as welcome:
+        gr.HTML(HERO_HTML)
         gr.Markdown("### How are you using this app?\nWe'll set up the inputs to fit your screen and keyboard.")
         device_pick = gr.Radio(["📱 Cell phone", "💻 Computer"], label="I'm on a...", elem_classes="device-pick")
 
     with gr.Column(visible=False, elem_classes="phone-ui") as main_app:
+        gr.HTML(HEADER_HTML)
         with gr.Row():
             device_note = gr.Markdown()
             switch_btn = gr.Button("Switch device", size="sm", scale=0)
@@ -326,6 +553,43 @@ with gr.Blocks(title="AI Resume Builder") as demo:
                 revision = gr.Textbox(label="Request changes", elem_classes="kb-text",
                                       placeholder="e.g. make the summary punchier, add my Kubernetes work at Acme, shorten bullets")
                 revise_btn = gr.Button("Revise")
+                with gr.Group(visible=ACCOUNTS_ON):
+                    gr.Markdown("**💾 Save to my sessions** — needs a free account (see the 👤 Account tab). "
+                                "Saved resumes are there whenever you sign in again.")
+                    session_title = gr.Textbox(label="Session name (optional)", elem_classes="kb-words",
+                                               placeholder="e.g. Fabrikam - Senior Data Analyst")
+                    with gr.Row():
+                        save_btn = gr.Button("💾 Save", variant="primary")
+                        save_new_btn = gr.Button("Save as a new copy")
+
+            # ---- Tab 4 -----------------------------------------------------
+            with gr.Tab("👤 Account", visible=ACCOUNTS_ON):
+                acct_status = gr.Markdown("Not signed in. Sign in to save resumes and open them on any later visit.")
+                with gr.Column() as signed_out_col:
+                    acct_email = gr.Textbox(label="Email", type="email", elem_classes="kb-email")
+                    acct_pw = gr.Textbox(label="Password", type="password", elem_classes="kb-pw",
+                                         info="At least 8 characters, with upper case, lower case and a number.")
+                    with gr.Row():
+                        sign_in_btn = gr.Button("Sign in", variant="primary")
+                        sign_up_btn = gr.Button("Create account")
+                    with gr.Accordion("Enter the code we emailed you", open=False) as code_acc:
+                        acct_code = gr.Textbox(label="6-digit code", elem_classes="kb-code")
+                        with gr.Row():
+                            confirm_btn = gr.Button("Confirm email", variant="primary")
+                            resend_btn = gr.Button("Send a new code")
+                    with gr.Accordion("Forgot your password?", open=False):
+                        gr.Markdown("Enter your email above, tap **Send reset code**, then enter the code and a new password.")
+                        forgot_btn = gr.Button("Send reset code")
+                        reset_code = gr.Textbox(label="Reset code", elem_classes="kb-code")
+                        new_pw = gr.Textbox(label="New password", type="password", elem_classes="kb-newpw")
+                        reset_btn = gr.Button("Set new password")
+                with gr.Column(visible=False) as signed_in_col:
+                    sessions_dd = gr.Dropdown(label="My saved sessions", choices=[], interactive=True)
+                    with gr.Row():
+                        open_btn = gr.Button("Open", variant="primary")
+                        refresh_btn = gr.Button("Refresh list")
+                        delete_btn = gr.Button("Delete", variant="stop")
+                    sign_out_btn = gr.Button("Sign out")
 
     PHONE_FIELDS = [f_name, f_email, f_phone, f_city, f_linkedin, f_title, f_company, f_dates, f_did,
                     f_earlier, f_edu, f_skills]
@@ -348,8 +612,34 @@ with gr.Blocks(title="AI Resume Builder") as demo:
     revise_btn.click(on_revise, [device_state, revision, rev_picks, background, jd, analysis_state, prefs, pref_picks,
                                  draft_state, *PHONE_FIELDS], outs)
 
+    # ---- Accounts --------------------------------------------------------------
+    login_outs = [user_state, saved_login, acct_status, signed_out_col, signed_in_col, sessions_dd, acct_pw]
+    L = len(login_outs)
+    demo.load(on_restore_login, [saved_login], login_outs)
+    sign_in_btn.click(_soft(on_sign_in, L), [acct_email, acct_pw], login_outs)
+    acct_pw.submit(_soft(on_sign_in, L), [acct_email, acct_pw], login_outs)
+    sign_up_btn.click(_soft(on_sign_up, 1), [acct_email, acct_pw], [code_acc])
+    confirm_btn.click(_soft(on_confirm, L), [acct_email, acct_code, acct_pw], login_outs)
+    resend_btn.click(_soft(on_resend, 0), [acct_email], None)
+    forgot_btn.click(_soft(on_forgot, 0), [acct_email], None)
+    reset_btn.click(_soft(on_reset, 1), [acct_email, reset_code, new_pw], [new_pw])
+    sign_out_btn.click(on_sign_out, [user_state], [*login_outs, session_id_state])
+
+    save_inputs = [user_state, session_id_state, session_title, draft_state, analysis_state, device_state,
+                   background, jd, prefs, pref_picks, *PHONE_FIELDS]
+    save_btn.click(_soft(lambda u, sid, *a: on_save(u, sid, False, *a), 2), save_inputs, [session_id_state, sessions_dd])
+    save_new_btn.click(_soft(lambda u, sid, *a: on_save(u, sid, True, *a), 2), save_inputs, [session_id_state, sessions_dd])
+    open_outs = [*outs, session_id_state, background, jd, prefs, pref_picks, *PHONE_FIELDS]
+    open_btn.click(_soft(on_open, len(open_outs)), [user_state, sessions_dd], open_outs)
+    refresh_btn.click(_soft(_session_choices, 1), [user_state], [sessions_dd])
+    delete_btn.click(_soft(on_delete, 2), [user_state, sessions_dd, session_id_state], [sessions_dd, session_id_state])
 
 if __name__ == "__main__":
     if not os.getenv("ANTHROPIC_API_KEY"):
         print("⚠️  ANTHROPIC_API_KEY is not set. Copy .env.example to .env and add your key.")
-    demo.queue().launch(theme=gr.themes.Soft(primary_hue="indigo"), css=PHONE_CSS, head=PHONE_HEAD)
+    if not ACCOUNTS_ON:
+        print("ℹ️  Accounts are off. Set COGNITO_CLIENT_ID and RESUME_BUCKET in .env to turn them on.")
+    elif not os.getenv("APP_SECRET"):
+        print("⚠️  APP_SECRET is not set, so 'stay signed in' won't survive a server restart.")
+    demo.queue().launch(theme=gr.themes.Soft(primary_hue="indigo"), css=PHONE_CSS + BRAND_CSS, head=PHONE_HEAD,
+                        favicon_path=str(ASSETS / "favicon.png"))
