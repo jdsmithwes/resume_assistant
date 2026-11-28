@@ -205,6 +205,7 @@ def _export(draft: ResumeDraft):
 
 
 def on_generate(device, background, jd_text, analysis, preferences, pref_picks, *phone_fields, progress=gr.Progress()):
+    jd_text = jd_text or ""   # an untouched textbox arrives as None
     background = compose_background(device, background, *phone_fields)
     preferences = _combine(pref_picks, preferences)
     if not (background or "").strip():
@@ -222,6 +223,7 @@ def on_generate(device, background, jd_text, analysis, preferences, pref_picks, 
 
 
 def on_revise(device, revision, rev_picks, background, jd_text, analysis, preferences, pref_picks, draft, *phone_fields):
+    jd_text = jd_text or ""
     background = compose_background(device, background, *phone_fields)
     preferences = _combine(pref_picks, preferences)
     revision = _combine(rev_picks, revision)
