@@ -99,7 +99,8 @@ def to_docx(r: Resume, path: Path) -> Path:
 
     cl = doc.add_paragraph(_contact_line(r))
     cl.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    cl.runs[0].font.size = Pt(9.5)
+    for run in cl.runs:  # no runs when the contact line is empty
+        run.font.size = Pt(9.5)
 
     _heading(doc, "Professional Summary")
     doc.add_paragraph(r.summary)
