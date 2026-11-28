@@ -10,13 +10,14 @@ import functools
 import os
 import tempfile
 import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import anthropic
 import gradio as gr
 
-from resume_ai import accounts, ats, intake, llm, render, speech, storage
+from resume_ai import accounts, ats, intake, llm, render, speech, storage, usage
 from resume_ai.schemas import JobAnalysis, ResumeDraft, ResumeReview
 
 OUT_DIR = Path(tempfile.gettempdir()) / "resume_builder_out"
@@ -30,6 +31,10 @@ def _friendly(e: Exception) -> str:
         return "Rate limited by the Claude API - wait a minute and try again."
     if isinstance(e, anthropic.APIConnectionError):
         return "Couldn't reach the Claude API - check your internet connection."
+    if isinstance(e, anthropic.APIStatusError) and "credit balance" in str(e).lower():
+        return "The free Claude capacity behind this tool is used up for now. Please try again later."
+    if isinstance(e, (anthropic.InternalServerError, anthropic.APITimeoutError)) or "overloaded" in str(e).lower():
+        return "Claude is busy right now - please try again in a minute."
     traceback.print_exc()
     return f"{type(e).__name__}: {e}"
 
@@ -37,6 +42,37 @@ def _friendly(e: Exception) -> str:
 def _append(existing: str, new: str) -> str:
     existing = (existing or "").rstrip()
     return f"{existing}\n\n{new}".strip() if existing else new
+
+
+def _client_ip(request) -> str | None:
+    if request is None:
+        return None
+    forwarded = request.headers.get("x-forwarded-for", "")   # CloudFront puts the visitor first
+    return forwarded.split(",")[0].strip() or (request.client.host if request.client else None)
+
+
+@contextmanager
+def _metered(user, request):
+    """Count one Claude-powered action against today's limits; refund it if the action fails."""
+    uid, ip = (user.user_id if user else None), _client_ip(request)
+    try:
+        left = usage.charge(uid, ip)
+    except usage.LimitReached as e:
+        raise gr.Error(str(e))
+    except Exception:  # noqa: BLE001 - a counter hiccup must never block people
+        traceback.print_exc()
+        left = None
+    try:
+        yield
+    except BaseException:
+        try:
+            usage.refund(uid, ip)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        raise
+    if left is not None and left <= 3:
+        gr.Info(f"{left} free action{'s' if left != 1 else ''} left today." if left else
+                "That was your last free action for today.")
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +143,10 @@ def _help(key, device):
     text = HELP[key][device]
     if key == "generate" and ACCOUNTS_ON:
         text += SAVE_TIP
+    if key == "generate" and usage.enabled():
+        lim = usage.limits()
+        text += (f" Free use: {lim['user']} Claude actions a day when signed in, {lim['anon']} without an account "
+                 "(generating, revising, reviewing and reading photos/PDFs each count as one).")
     return text
 
 
@@ -149,37 +189,40 @@ def on_transcribe(audio_path, current):
         raise gr.Error(_friendly(e))
 
 
-def _extract_many(files, current, purpose):
+def _extract_many(files, current, purpose, user=None, request=None):
     if not files:
         raise gr.Error("Add an image, photo or PDF first.")
     files = files if isinstance(files, list) else [files]
     text = current
     for f in files:
         path = f if isinstance(f, str) else f.name
-        try:
-            text = _append(text, llm.extract_text_from_file(path, purpose))
-        except Exception as e:  # noqa: BLE001
-            raise gr.Error(_friendly(e))
+        with _metered(user, request):
+            try:
+                text = _append(text, llm.extract_text_from_file(path, purpose))
+            except Exception as e:  # noqa: BLE001
+                raise gr.Error(_friendly(e))
     return text
 
 
-def on_extract_background(files, cam, current):
+def on_extract_background(user, request: gr.Request, files, cam, current):
     items = [*(files or []), *([cam] if cam else [])]
-    return _extract_many(items, current, "candidate background (resume, LinkedIn profile, notes, or certificates)"), None, None
+    return (_extract_many(items, current, "candidate background (resume, LinkedIn profile, notes, or certificates)",
+                          user, request), None, None)
 
 
-def on_extract_jd(files, cam, current):
+def on_extract_jd(user, request: gr.Request, files, cam, current):
     items = [*(files or []), *([cam] if cam else [])]
-    return _extract_many(items, current, "job description / job posting"), None, None
+    return _extract_many(items, current, "job description / job posting", user, request), None, None
 
 
-def on_analyze(jd_text):
+def on_analyze(user, request: gr.Request, jd_text):
     if not (jd_text or "").strip():
         raise gr.Error("Paste or capture a job description first.")
-    try:
-        a = llm.analyze_job_description(jd_text)
-    except Exception as e:  # noqa: BLE001
-        raise gr.Error(_friendly(e))
+    with _metered(user, request):
+        try:
+            a = llm.analyze_job_description(jd_text)
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(_friendly(e))
     rows = [[k.term, k.category.replace("_", " "), k.importance.replace("_", " "), ", ".join(k.aliases)] for k in a.keywords]
     header = f"### {a.job_title}" + (f" · {a.company}" if a.company else "") + f"  \n*{a.seniority}* — {a.summary}"
     return a, header, rows
@@ -204,25 +247,28 @@ def _export(draft: ResumeDraft):
     return str(docx_p), str(pdf_p)
 
 
-def on_generate(device, background, jd_text, analysis, preferences, pref_picks, *phone_fields, progress=gr.Progress()):
+def on_generate(user, request: gr.Request, device, background, jd_text, analysis, preferences, pref_picks,
+                progress=gr.Progress(), *phone_fields):
     jd_text = jd_text or ""   # an untouched textbox arrives as None
     background = compose_background(device, background, *phone_fields)
     preferences = _combine(pref_picks, preferences)
     if not (background or "").strip():
         raise gr.Error("Tell me about yourself on the '1 · Your background' tab first.")
-    try:
-        if jd_text.strip() and analysis is None:
-            progress(0.1, desc="Analyzing job description...")
-            analysis = llm.analyze_job_description(jd_text)
-        progress(0.3, desc="Writing your resume with Claude (this can take a minute)...")
-        draft = llm.write_resume(background, jd_text, analysis, preferences)
-    except Exception as e:  # noqa: BLE001
-        raise gr.Error(_friendly(e))
+    with _metered(user, request):
+        try:
+            if jd_text.strip() and analysis is None:
+                progress(0.1, desc="Analyzing job description...")
+                analysis = llm.analyze_job_description(jd_text)
+            progress(0.3, desc="Writing your resume with Claude (this can take a minute)...")
+            draft = llm.write_resume(background, jd_text, analysis, preferences)
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(_friendly(e))
     progress(0.9, desc="Building PDF and Word files...")
     return _finish(draft, analysis, background)
 
 
-def on_revise(device, revision, rev_picks, background, jd_text, analysis, preferences, pref_picks, draft, *phone_fields):
+def on_revise(user, request: gr.Request, device, revision, rev_picks, background, jd_text, analysis, preferences,
+              pref_picks, draft, *phone_fields):
     jd_text = jd_text or ""
     background = compose_background(device, background, *phone_fields)
     preferences = _combine(pref_picks, preferences)
@@ -231,10 +277,11 @@ def on_revise(device, revision, rev_picks, background, jd_text, analysis, prefer
         raise gr.Error("Generate a resume first.")
     if not (revision or "").strip():
         raise gr.Error("Pick or describe what you'd like changed.")
-    try:
-        new = llm.write_resume(background, jd_text, analysis, preferences, previous=draft, revision_request=revision)
-    except Exception as e:  # noqa: BLE001
-        raise gr.Error(_friendly(e))
+    with _metered(user, request):
+        try:
+            new = llm.write_resume(background, jd_text, analysis, preferences, previous=draft, revision_request=revision)
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(_friendly(e))
     return _finish(new, analysis, background)
 
 
@@ -481,7 +528,7 @@ INDUSTRIES = ["Technology / Software", "Data & Analytics", "Finance & Banking", 
               "Construction & Trades", "Retail & Hospitality", "Government & Public Sector", "Nonprofit",
               "Creative & Design", "Media & Communications", "Real Estate"]
 YEARS = ["Less than 1 year", "1-2 years", "3-5 years", "6-9 years", "10-14 years", "15+ years"]
-_PRIORITY_ICON = {"High": "🔴 High", "Medium": "🟠 Medium", "Low": "🟢 Low"}
+_PRIORITY_ICON = {"High": "🔴", "Medium": "🟠", "Low": "🟢"}
 
 
 def _review_markdown(review: ResumeReview, before: dict, after: dict, basis: str, notes: list[str]) -> str:
@@ -489,10 +536,10 @@ def _review_markdown(review: ResumeReview, before: dict, after: dict, basis: str
           f"*Keyword coverage for {basis}, scored the same way for both versions.*", "",
           review.overall_assessment, "", "### ✅ What's already working"]
     md += [f"- {x}" for x in review.strengths]
-    md += ["", "### 🛠️ What we fixed", "", "| Priority | Area | What we found | What we changed |",
-           "|---|---|---|---|"]
+    md += ["", "### 🛠️ What we fixed", "", "🔴 high · 🟠 medium · 🟢 low priority", "",
+           "| What we found | What we changed |", "|---|---|"]
     cell = lambda t: t.replace("|", "/").replace("\n", " ")  # noqa: E731
-    md += [f"| {_PRIORITY_ICON[i.priority]} | {i.area} | {cell(i.finding)} | {cell(i.fix_applied)} |"
+    md += [f"| {_PRIORITY_ICON[i.priority]} **{i.area}** - {cell(i.finding)} | {cell(i.fix_applied)} |"
            for i in review.issues]
     if after["missing_required"]:
         md += ["", "**Commonly screened keywords still missing:** " + ", ".join(after["missing_required"])
@@ -504,7 +551,8 @@ def _review_markdown(review: ResumeReview, before: dict, after: dict, basis: str
     return "\n".join(md)
 
 
-def on_review(user, file, industry, years, target_role, tailor, jd_text, analysis, progress=gr.Progress()):
+def on_review(user, file, industry, years, target_role, tailor, jd_text, analysis, request: gr.Request,
+              progress=gr.Progress()):
     if user is None:
         raise gr.Error("Sign in on the '👤 Account' tab first.")
     if not file:
@@ -514,44 +562,45 @@ def on_review(user, file, industry, years, target_role, tailor, jd_text, analysi
     if not years:
         raise gr.Error("Pick how long you've been in that industry.")
     path = file if isinstance(file, str) else file.name
-    try:
-        progress(0.05, desc="Reading your resume...")
-        text, notes = intake.read_resume(path)
-    except ValueError as e:
-        raise gr.Error(str(e))
-    except Exception as e:  # noqa: BLE001
-        raise gr.Error(_friendly(e))
+    with _metered(user, request):
+        try:
+            progress(0.05, desc="Reading your resume...")
+            text, notes = intake.read_resume(path)
+        except ValueError as e:
+            raise gr.Error(str(e))
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(_friendly(e))
 
-    # Keep the original in the profile (once per unique file).
-    sha = intake.file_hash(path)
-    try:
-        existing = storage.find_original(user.user_id, sha)
-        if existing:
-            original_id, original_title = existing["session_id"], existing["title"]
-            saved_note = f"Your original **{original_title}** is already in your profile."
-        else:
-            original_title = Path(path).stem.replace("_", " ")[:80]
-            original_id = storage.save_original(user.user_id, title=original_title, file_path=path, text=text,
-                                                notes=notes, industry=industry, years=years, file_sha=sha)
-            saved_note = f"Your original **{original_title}** was saved to your profile."
-    except Exception as e:  # noqa: BLE001
-        raise gr.Error(f"Couldn't save your original: {_friendly(e)}")
+        # Keep the original in the profile (once per unique file).
+        sha = intake.file_hash(path)
+        try:
+            existing = storage.find_original(user.user_id, sha)
+            if existing:
+                original_id, original_title = existing["session_id"], existing["title"]
+                saved_note = f"Your original **{original_title}** is already in your profile."
+            else:
+                original_title = Path(path).stem.replace("_", " ")[:80]
+                original_id = storage.save_original(user.user_id, title=original_title, file_path=path, text=text,
+                                                    notes=notes, industry=industry, years=years, file_sha=sha)
+                saved_note = f"Your original **{original_title}** was saved to your profile."
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(f"Couldn't save your original: {_friendly(e)}")
 
-    try:
-        storage.update_profile(user.user_id, industry=industry, years=years, target_role=(target_role or "").strip())
-    except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        try:
+            storage.update_profile(user.user_id, industry=industry, years=years, target_role=(target_role or "").strip())
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
 
-    use_job = bool(tailor and (analysis or (jd_text or "").strip()))
-    try:
-        if use_job and analysis is None:
-            progress(0.15, desc="Analyzing the job on tab 2...")
-            analysis = llm.analyze_job_description(jd_text)
-        progress(0.25, desc=f"Reviewing as a {industry} recruiter and rewriting (this can take a minute)...")
-        review = llm.review_resume(text, industry, years, target_role, "\n".join(notes),
-                                   jd_text if use_job else "", analysis if use_job else None)
-    except Exception as e:  # noqa: BLE001
-        raise gr.Error(_friendly(e))
+        use_job = bool(tailor and (analysis or (jd_text or "").strip()))
+        try:
+            if use_job and analysis is None:
+                progress(0.15, desc="Analyzing the job on tab 2...")
+                analysis = llm.analyze_job_description(jd_text)
+            progress(0.25, desc=f"Reviewing as a {industry} recruiter and rewriting (this can take a minute)...")
+            review = llm.review_resume(text, industry, years, target_role, "\n".join(notes),
+                                       jd_text if use_job else "", analysis if use_job else None)
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(_friendly(e))
 
     progress(0.9, desc="Scoring and building files...")
     if use_job:
@@ -820,9 +869,9 @@ with gr.Blocks(title=APP_NAME) as demo:
                 with gr.Column(visible=False) as review_col:
                     rv_file = gr.File(label="Your current resume", file_types=intake.ACCEPTED, type="filepath")
                     with gr.Row():
-                        rv_industry = gr.Dropdown(INDUSTRIES, label="What industry are you in?", allow_custom_value=True,
+                        rv_industry = gr.Dropdown(INDUSTRIES, value=None, label="What industry are you in?", allow_custom_value=True,
                                                   info="Pick one, or type your own.")
-                        rv_years = gr.Dropdown(YEARS, label="How long have you been in it?")
+                        rv_years = gr.Dropdown(YEARS, value=None, label="How long have you been in it?")
                     rv_role = gr.Textbox(label="Role you're aiming for (optional)", elem_classes="kb-words",
                                          placeholder="e.g. Senior Financial Analyst")
                     rv_tailor = gr.Checkbox(label="Also tailor it to the job on '2 · Target job' (if you added one)")
@@ -882,14 +931,15 @@ with gr.Blocks(title=APP_NAME) as demo:
     switch_btn.click(on_switch, None, [welcome, main_app, device_pick])
 
     bg_transcribe.click(on_transcribe, [bg_audio, background], [background, bg_audio])
-    bg_extract.click(on_extract_background, [bg_files, bg_cam, background], [background, bg_files, bg_cam])
-    jd_extract.click(on_extract_jd, [jd_files, jd_cam, jd], [jd, jd_files, jd_cam])
-    analyze_btn.click(on_analyze, [jd], [analysis_state, jd_header, kw_table])
+    bg_extract.click(_soft(on_extract_background, 3), [user_state, bg_files, bg_cam, background], [background, bg_files, bg_cam])
+    jd_extract.click(_soft(on_extract_jd, 3), [user_state, jd_files, jd_cam, jd], [jd, jd_files, jd_cam])
+    analyze_btn.click(_soft(on_analyze, 3), [user_state, jd], [analysis_state, jd_header, kw_table])
     jd.change(lambda: None, None, analysis_state)  # JD edited -> stale analysis
 
     outs = [draft_state, analysis_state, preview, score_md, score_table, gaps_md, docx_out, pdf_out]
-    gen_btn.click(on_generate, [device_state, background, jd, analysis_state, prefs, pref_picks, *PHONE_FIELDS], outs)
-    revise_btn.click(on_revise, [device_state, revision, rev_picks, background, jd, analysis_state, prefs, pref_picks,
+    gen_btn.click(_soft(on_generate, len(outs)), [user_state, device_state, background, jd, analysis_state, prefs, pref_picks,
+                                               *PHONE_FIELDS], outs)
+    revise_btn.click(_soft(on_revise, len(outs)), [user_state, device_state, revision, rev_picks, background, jd, analysis_state, prefs, pref_picks,
                                  draft_state, *PHONE_FIELDS], outs)
 
     # ---- Accounts --------------------------------------------------------------

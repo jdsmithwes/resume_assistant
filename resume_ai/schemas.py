@@ -96,7 +96,8 @@ class ReviewIssue(BaseModel):
     priority: Literal["High", "Medium", "Low"]
     finding: str = Field(description="What is wrong in the ORIGINAL resume, specific and concrete.")
     fix_applied: str = Field(description="What the improved version changed to fix it. If it can't be fixed without "
-                                         "facts the candidate hasn't given, say so and add a gaps_and_questions entry.")
+                                         "facts the candidate hasn't given, say 'needs your input - see Worth adding'. "
+                                         "Never mention internal field names.")
 
 
 class ResumeReview(BaseModel):

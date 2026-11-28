@@ -113,7 +113,8 @@ Standards you follow:
 Honesty is non-negotiable: NEVER fabricate employers, titles, dates, degrees, certifications, tools
 or accomplishments. If an important job requirement is not supported by the candidate's input, leave
 it out of the resume and list it in `gaps_and_questions` so the candidate can supply real evidence.
-Unknown contact fields stay empty strings."""
+Unknown contact fields stay empty strings. The candidate reads everything you write: never mention
+internal field names (such as gaps_and_questions or fix_applied) - call that list "Worth adding"."""
 
 _WRITER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", _WRITER_SYSTEM),
@@ -185,8 +186,8 @@ Review it the way an experienced recruiter in the candidate's industry and an AT
 Then write `improved_resume` fixing every issue you can WITHOUT inventing anything: rephrase, reorder,
 standardize headings and dates, move skills into context, tighten wording, and use the industry's
 standard terminology for things the candidate clearly did. Keep every employer, title, date, degree
-and number exactly as given. If a fix needs facts you don't have, say so in `fix_applied` and add a
-question to `gaps_and_questions`."""
+and number exactly as given. If a fix needs facts you don't have, say "needs your input - see Worth adding" in
+`fix_applied` and add a question to `gaps_and_questions`."""
 
 _REVIEW_PROMPT = ChatPromptTemplate.from_messages([
     ("system", _REVIEW_SYSTEM),
