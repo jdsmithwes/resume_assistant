@@ -23,7 +23,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.platypus import HRFlowable, ListFlowable, ListItem, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from .schemas import Resume
+from .schemas import CoverLetter, Resume
 
 ACCENT = "1F3864"  # dark navy - prints fine in grayscale
 
@@ -254,3 +254,59 @@ def to_markdown(r: Resume) -> str:
     if r.projects:
         md += ["", "## Projects"] + [f"- **{p.name}** — {p.description}" for p in r.projects]
     return "\n".join(md)
+
+
+# ---------------------------------------------------------------------------
+# Cover letters (the editable plain text is the source for the files)
+# ---------------------------------------------------------------------------
+def letter_to_text(letter: CoverLetter) -> str:
+    parts = [letter.greeting.strip(), *[p.strip() for p in letter.paragraphs if p.strip()],
+             "\n".join(x for x in [letter.sign_off.strip(), letter.signature_name.strip()] if x)]
+    return "\n\n".join(p for p in parts if p)
+
+
+def _letter_blocks(text: str) -> list[str]:
+    return [b.strip() for b in re.split(r"\n\s*\n", (text or "").strip()) if b.strip()]
+
+
+def letter_to_docx(text: str, path: Path, name: str = "", contact: str = "") -> Path:
+    doc = Document()
+    for s in doc.sections:
+        s.top_margin = s.bottom_margin = Inches(1)
+        s.left_margin = s.right_margin = Inches(1)
+    style = doc.styles["Normal"]
+    style.font.name, style.font.size = "Calibri", Pt(11)
+    if name:
+        p = doc.add_paragraph()
+        r = p.add_run(name)
+        r.bold, r.font.size = True, Pt(14)
+        p.paragraph_format.space_after = Pt(0)
+    if contact:
+        doc.add_paragraph(contact).paragraph_format.space_after = Pt(14)
+    for block in _letter_blocks(text):
+        p = doc.add_paragraph()
+        lines = block.split("\n")
+        for i, line in enumerate(lines):
+            p.add_run(line)
+            if i < len(lines) - 1:
+                p.add_run().add_break()
+        p.paragraph_format.space_after = Pt(10)
+    doc.save(path)
+    return Path(path)
+
+
+def letter_to_pdf(text: str, path: Path, name: str = "", contact: str = "") -> Path:
+    body = ParagraphStyle("body", fontName="Helvetica", fontSize=11, leading=15, spaceAfter=10)
+    head = ParagraphStyle("head", fontName="Helvetica-Bold", fontSize=14, leading=18)
+    sub = ParagraphStyle("sub", fontName="Helvetica", fontSize=10, leading=13, spaceAfter=16,
+                         textColor=HexColor("#444444"))
+    flow = []
+    if name:
+        flow.append(Paragraph(escape(name), head))
+    if contact:
+        flow.append(Paragraph(escape(contact), sub))
+    for block in _letter_blocks(text):
+        flow.append(Paragraph("<br/>".join(escape(l) for l in block.split("\n")), body))
+    SimpleDocTemplate(str(path), pagesize=LETTER, leftMargin=inch, rightMargin=inch,
+                      topMargin=inch, bottomMargin=inch).build(flow)
+    return Path(path)

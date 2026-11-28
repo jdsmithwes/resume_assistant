@@ -328,7 +328,8 @@ def _session_choices(user):
         raise gr.Error(f"Couldn't load your saved sessions: {_friendly(e)}")
     choices = []
     for m in metas:
-        icon = {"original": "📄 Original: ", "improved": "✨ Improved: "}.get(m.get("kind"), "")
+        icon = {"original": "📄 Original: ", "improved": "✨ Improved: ",
+                "cover_letter": "✉️ Cover letter: "}.get(m.get("kind"), "")
         bits = [icon + m.get("title", "Untitled")]
         if m.get("job"):
             bits.append(m["job"])
@@ -464,7 +465,9 @@ def on_open(user, session_id):
     try:
         s = storage.load_session(user.user_id, session_id)
         if s.get("kind") == "original":
-            return _open_original(user, session_id, s)
+            return (*_open_original(user, session_id, s), *(gr.skip(),) * CL_OPEN_N)
+        if s.get("kind") == "cover_letter":
+            return _open_cover_letter(user, session_id, s)
         base = render.safe_filename(f"{s['draft'].resume.contact.full_name}_Resume")
         docx_p, pdf_p = storage.download_files(user.user_id, session_id, OUT_DIR, base)
     except Exception as e:  # noqa: BLE001
@@ -475,7 +478,7 @@ def on_open(user, session_id):
     gr.Info("Session opened - see the '3 · Generate resume' tab.")
     blanks = [""] * len(PHONE_FIELD_LABELS)   # saved background already includes the phone fields
     return (draft, analysis, render.to_markdown(draft.resume), score_md, score_rows, gaps, docx_p, pdf_p,
-            session_id, s["background"], s["jd"], s["preferences"], [], *blanks)
+            session_id, s["background"], s["jd"], s["preferences"], [], *blanks, *(gr.skip(),) * CL_OPEN_N)
 
 
 def _open_original(user, session_id, s):
@@ -515,6 +518,155 @@ def on_status():
     if st.get("level") in ("warn", "paused") and st.get("message"):
         return gr.update(value=f"⚠️ **Heads up:** {st['message']}", visible=True)
     return gr.update(value="", visible=False)
+
+
+CL_OPEN_N = 6   # cover-letter outputs appended to the open-session outputs
+
+
+def _open_cover_letter(user, session_id, s):
+    base = render.safe_filename(s.get("title") or "Cover_Letter")
+    docx_p, pdf_p = storage.download_files(user.user_id, session_id, OUT_DIR, base)
+    gr.Info("Cover letter opened - see the '✉️ Cover letter' tab.")
+    state = {"jd": s.get("jd", ""), "company": s.get("company", ""), "job": "", "name": "", "contact": "",
+             "review_md": s.get("review_md", "")}
+    resume_skips = (gr.skip(),) * (8 + 1 + 4 + len(PHONE_FIELD_LABELS))
+    return (*resume_skips, s.get("letter_text", ""), s.get("review_md", ""), docx_p, pdf_p, session_id, state)
+
+
+# ---------------------------------------------------------------------------
+# Cover letters
+# ---------------------------------------------------------------------------
+LETTER_TONES = ["Confident and warm", "Formal and polished", "Enthusiastic", "Concise and direct"]
+LETTER_CHANGES = ["Make it shorter", "More formal", "Warmer and more personal", "Stronger opening",
+                  "Lead with my biggest result"]
+
+
+def _letter_materials(override, draft, background, device, phone_fields):
+    """What the letter may draw on: pasted text > the resume on tab 3 > the background on tab 1."""
+    if (override or "").strip():
+        return override.strip(), "the experience you pasted here"
+    if draft is not None:
+        return ats.resume_to_text(draft.resume), "your resume on '3 · Generate resume'"
+    bg = compose_background(device, background, *phone_fields)
+    if (bg or "").strip():
+        return bg.strip(), "your background on '1 · Your background'"
+    raise gr.Error("Add your experience first: generate a resume (tab 3), fill in tab 1, or paste it here.")
+
+
+def _letter_files(text, state):
+    out = OUT_DIR / "letters"
+    out.mkdir(parents=True, exist_ok=True)
+    base = render.safe_filename(f"{state.get('name') or 'Cover'}_Cover_Letter_{state.get('company') or ''}".rstrip("_"))
+    return (str(render.letter_to_docx(text, out / f"{base}.docx", state.get("name", ""), state.get("contact", ""))),
+            str(render.letter_to_pdf(text, out / f"{base}.pdf", state.get("name", ""), state.get("contact", ""))))
+
+
+def _letter_review_md(res, used_from: str, words: int) -> str:
+    md = []
+    if res.review_summary.strip():
+        md += ["### 🔍 Review of your letter", res.review_summary, ""]
+    if res.issues:
+        cell = lambda t: t.replace("|", "/").replace("\n", " ")  # noqa: E731
+        md += ["🔴 high · 🟠 medium · 🟢 low priority", "", "| What we found | What we changed |", "|---|---|"]
+        md += [f"| {_PRIORITY_ICON[i.priority]} **{i.area}** - {cell(i.finding)} | {cell(i.fix_applied)} |"
+               for i in res.issues]
+        md.append("")
+    if res.match_points:
+        md += ["### 🎯 How the letter answers the job", "", "| The employer needs | Your evidence |", "|---|---|"]
+        md += [f"| {m.employer_need.replace('|', '/')} | {m.evidence.replace('|', '/')} |" for m in res.match_points]
+        md.append("")
+    if res.gaps_and_questions:
+        md += ["### 💡 Worth adding (only if true)"] + [f"- {g}" for g in res.gaps_and_questions] + [""]
+    md.append(f"*Drew on {used_from} · {words} words. Edit the letter below, then use* **Update files from my edits**.")
+    return "\n".join(md)
+
+
+def on_cl_read(user, request: gr.Request, file, current):
+    if not file:
+        raise gr.Error("Choose your cover letter file first.")
+    path = file if isinstance(file, str) else file.name
+    def read():
+        return intake.read_resume(path, "cover letter")[0]
+    try:
+        if Path(path).suffix.lower() in (".docx", ".txt"):
+            text = read()
+        else:
+            with _metered(user, request):
+                text = read()
+    except ValueError as e:
+        raise gr.Error(str(e))
+    except gr.Error:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(_friendly(e))
+    return _append(current, text), None
+
+
+def on_cl_write(user, request: gr.Request, device, existing, materials, company, manager, tone, notes, draft,
+                background, jd_text, analysis, progress=gr.Progress(), *phone_fields):
+    jd_text = jd_text or ""
+    text_in, used_from = _letter_materials(materials, draft, background, device, phone_fields)
+    with _metered(user, request):
+        try:
+            progress(0.2, desc="Writing your cover letter with Claude...")
+            res = llm.write_cover_letter(text_in, jd_text, analysis, existing=existing or "", company=company or "",
+                                         manager=manager or "", tone=tone or "", notes=notes or "")
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(_friendly(e))
+    letter_text = render.letter_to_text(res.letter)
+    contact = render._contact_line(draft.resume) if draft is not None else ""
+    state = {"jd": jd_text, "company": (company or "").strip() or (analysis.company if analysis else ""),
+             "job": analysis.job_title if analysis else "", "name": res.letter.signature_name, "contact": contact,
+             "materials": text_in}
+    review_md = _letter_review_md(res, used_from, len(letter_text.split()))
+    state["review_md"] = review_md
+    docx_p, pdf_p = _letter_files(letter_text, state)
+    return review_md, letter_text, docx_p, pdf_p, state, None
+
+
+def on_cl_revise(user, request: gr.Request, letter_text, picks, change, tone, state, analysis):
+    if not (letter_text or "").strip() or not state:
+        raise gr.Error("Write or tailor a letter first.")
+    request_text = _combine(picks, change)
+    if not request_text:
+        raise gr.Error("Pick or describe what you'd like changed.")
+    with _metered(user, request):
+        try:
+            res = llm.write_cover_letter(state.get("materials", ""), state.get("jd", ""), analysis,
+                                         company=state.get("company", ""), tone=tone or "",
+                                         previous=letter_text, revision_request=request_text)
+        except Exception as e:  # noqa: BLE001
+            raise gr.Error(_friendly(e))
+    new_text = render.letter_to_text(res.letter)
+    docx_p, pdf_p = _letter_files(new_text, state)
+    return new_text, docx_p, pdf_p, [], ""
+
+
+def on_cl_rebuild(letter_text, state):
+    if not (letter_text or "").strip():
+        raise gr.Error("There's no letter to build files from yet.")
+    docx_p, pdf_p = _letter_files(letter_text, state or {})
+    gr.Info("Word and PDF updated from your edits.")
+    return docx_p, pdf_p
+
+
+def on_cl_save(user, cl_session_id, as_new, title, letter_text, state):
+    if user is None:
+        raise gr.Error("Sign in on the '👤 Account' tab to save cover letters.")
+    if not (letter_text or "").strip():
+        raise gr.Error("Write or tailor a letter first.")
+    state = state or {}
+    docx_p, pdf_p = _letter_files(letter_text, state)
+    job = " · ".join(x for x in [state.get("job", ""), state.get("company", "")] if x)
+    try:
+        sid = storage.save_cover_letter(user.user_id, title=title, letter_text=letter_text, jd=state.get("jd", ""),
+                                        company=state.get("company", ""), job=job, docx_path=docx_p, pdf_path=pdf_p,
+                                        review_md=state.get("review_md", ""),
+                                        session_id=None if as_new else cl_session_id)
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't save: {_friendly(e)}")
+    gr.Info("Cover letter saved.")
+    return sid, _session_choices(user)
 
 
 def on_delete(user, session_id, current_session_id):
@@ -780,6 +932,8 @@ with gr.Blocks(title=APP_NAME) as demo:
     device_state = gr.State("computer")
     user_state = gr.State(None)          # accounts.User, server-side only
     review_state = gr.State(None)        # last review result, until saved or skipped
+    cl_state = gr.State(None)            # last cover letter's context (job, company, name, materials)
+    cl_session_state = gr.State(None)    # saved cover letter currently open
     session_id_state = gr.State(None)    # saved session currently open/last saved
     # Refresh token kept (encrypted) in this browser's localStorage so a later
     # visit signs straight back in, for up to 30 days.
@@ -922,6 +1076,49 @@ with gr.Blocks(title=APP_NAME) as demo:
                     with gr.Accordion("Preview the improved resume", open=False):
                         rv_preview = gr.Markdown()
 
+            # ---- Cover letter ---------------------------------------------
+            with gr.Tab("✉️ Cover letter"):
+                gr.Markdown("**What to do here:** tailor a cover letter to the job on '2 · Target job'. Have one "
+                            "already? Paste or upload it and we'll review it and improve it; otherwise we'll write one "
+                            "from your resume (tab 3) or background (tab 1). Everything comes from your own experience "
+                            "- nothing is invented. Edit the result freely before downloading.",
+                            elem_classes="tab-help")
+                with gr.Accordion("Your current cover letter (optional - to review and improve it)", open=False):
+                    cl_file = gr.File(label="Upload it (PDF, Word, text or a photo)", file_types=intake.ACCEPTED,
+                                      type="filepath")
+                    cl_read_btn = gr.Button("Read & add below")
+                    cl_existing = gr.Textbox(label="Or paste it here", lines=8, elem_classes="kb-text")
+                with gr.Row():
+                    cl_company = gr.Textbox(label="Company (optional)", elem_classes="kb-words",
+                                            placeholder="Taken from the job posting if left blank")
+                    cl_manager = gr.Textbox(label="Hiring manager's name (optional)", elem_classes="kb-name",
+                                            placeholder="e.g. Ms. Rivera")
+                cl_tone = gr.Dropdown(LETTER_TONES, value=LETTER_TONES[0], label="Tone")
+                with gr.Accordion("More options", open=False):
+                    cl_materials = gr.Textbox(label="Experience to draw on (optional)", lines=5, elem_classes="kb-text",
+                                              placeholder="Leave blank to use your resume on tab 3, or tab 1")
+                    cl_notes = gr.Textbox(label="Anything to mention? (only if true)", lines=2, elem_classes="kb-text",
+                                          placeholder="e.g. referred by Sam Lee; relocating to Denver in June")
+                cl_btn = gr.Button("✉️ Write / tailor my cover letter", variant="primary", size="lg")
+                cl_review_md = gr.Markdown()
+                cl_letter = gr.Textbox(label="Your cover letter (edit freely)", lines=16, elem_classes="kb-text")
+                with gr.Row():
+                    cl_docx = gr.File(label="Cover letter (.docx)")
+                    cl_pdf = gr.File(label="Cover letter (PDF)")
+                cl_rebuild_btn = gr.Button("Update files from my edits")
+                cl_picks = gr.CheckboxGroup(LETTER_CHANGES, label="Quick changes (tap any)")
+                cl_change = gr.Textbox(label="Request changes", elem_classes="kb-text",
+                                       placeholder="e.g. mention my bilingual customer support work")
+                cl_revise_btn = gr.Button("Revise letter")
+                with gr.Group(visible=SAVE_ON):
+                    gr.Markdown("**💾 Save this letter** — it appears with your resumes on the "
+                                + ("📁 My resumes" if LOCAL_MODE else "👤 Account") + " tab.")
+                    cl_title = gr.Textbox(label="Name (optional)", elem_classes="kb-words",
+                                          placeholder="e.g. Fabrikam - cover letter")
+                    with gr.Row():
+                        cl_save_btn = gr.Button("💾 Save letter", variant="primary")
+                        cl_save_new_btn = gr.Button("Save as a new copy")
+
             # ---- Tab 4 -----------------------------------------------------
             with gr.Tab("📁 My resumes" if LOCAL_MODE else "👤 Account", visible=SAVE_ON):
                 acct_status = gr.Markdown("Not signed in. Sign in to save resumes and open them on any later visit.")
@@ -995,13 +1192,25 @@ with gr.Blocks(title=APP_NAME) as demo:
                    background, jd, prefs, pref_picks, *PHONE_FIELDS]
     save_btn.click(_soft(lambda u, sid, *a: on_save(u, sid, False, *a), 2), save_inputs, [session_id_state, sessions_dd])
     save_new_btn.click(_soft(lambda u, sid, *a: on_save(u, sid, True, *a), 2), save_inputs, [session_id_state, sessions_dd])
-    open_outs = [*outs, session_id_state, background, jd, prefs, pref_picks, *PHONE_FIELDS]
+    open_outs = [*outs, session_id_state, background, jd, prefs, pref_picks, *PHONE_FIELDS,
+                 cl_letter, cl_review_md, cl_docx, cl_pdf, cl_session_state, cl_state]
     open_btn.click(_soft(on_open, len(open_outs)), [user_state, sessions_dd], open_outs)
     refresh_btn.click(_soft(_session_choices, 1), [user_state], [sessions_dd])
     rv_btn.click(_soft(on_review, 8), [user_state, rv_file, rv_industry, rv_years, rv_role, rv_tailor, jd, analysis_state],
                  [rv_review_md, rv_preview, rv_docx, rv_pdf, rv_save_group, rv_saved_note, review_state, sessions_dd])
     rv_yes.click(_soft(on_save_improved, 3), [user_state, review_state], [rv_save_group, rv_saved_note, sessions_dd])
     rv_no.click(on_skip_save, None, [rv_save_group, rv_saved_note])
+    cl_read_btn.click(_soft(on_cl_read, 2), [user_state, cl_file, cl_existing], [cl_existing, cl_file])
+    cl_btn.click(_soft(on_cl_write, 6), [user_state, device_state, cl_existing, cl_materials, cl_company, cl_manager,
+                                         cl_tone, cl_notes, draft_state, background, jd, analysis_state, *PHONE_FIELDS],
+                 [cl_review_md, cl_letter, cl_docx, cl_pdf, cl_state, cl_session_state])
+    cl_revise_btn.click(_soft(on_cl_revise, 5), [user_state, cl_letter, cl_picks, cl_change, cl_tone, cl_state,
+                                                 analysis_state], [cl_letter, cl_docx, cl_pdf, cl_picks, cl_change])
+    cl_rebuild_btn.click(_soft(on_cl_rebuild, 2), [cl_letter, cl_state], [cl_docx, cl_pdf])
+    cl_save_btn.click(_soft(lambda u, sid, *a: on_cl_save(u, sid, False, *a), 2),
+                      [user_state, cl_session_state, cl_title, cl_letter, cl_state], [cl_session_state, sessions_dd])
+    cl_save_new_btn.click(_soft(lambda u, sid, *a: on_cl_save(u, sid, True, *a), 2),
+                          [user_state, cl_session_state, cl_title, cl_letter, cl_state], [cl_session_state, sessions_dd])
     delete_btn.click(_soft(on_delete, 2), [user_state, sessions_dd, session_id_state], [sessions_dd, session_id_state])
 
 if __name__ == "__main__":

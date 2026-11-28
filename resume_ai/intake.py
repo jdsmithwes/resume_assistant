@@ -46,20 +46,20 @@ def _docx(path: str) -> tuple[str, list[str]]:
     return "\n".join(lines), notes
 
 
-def read_resume(path: str) -> tuple[str, list[str]]:
+def read_resume(path: str, what: str = "resume") -> tuple[str, list[str]]:
     """Returns (text, notes). Raises ValueError for unsupported/empty files."""
     ext = Path(path).suffix.lower()
     if ext not in ACCEPTED:
-        raise ValueError(f"Unsupported file type '{ext}'. Upload a PDF, Word (.docx), text file or a photo.")
+        raise ValueError(f"Unsupported file type '{ext}'. Upload a PDF, Word (.docx), text file or a photo of your {what}.")
     if ext == ".docx":
         text, notes = _docx(path)
     elif ext == ".txt":
         text, notes = Path(path).read_text(errors="replace"), ["Uploaded as plain text."]
     elif ext == ".pdf":
-        text = llm.extract_text_from_file(path, "resume")
+        text = llm.extract_text_from_file(path, what)
         notes = ["Uploaded as a PDF. Most modern ATS read PDFs, but some older ones prefer .docx."]
     else:
-        text = llm.extract_text_from_file(path, "resume")
+        text = llm.extract_text_from_file(path, what)
         notes = ["Uploaded as an image/photo. ATS cannot read text inside images - always submit a .docx or text PDF."]
     if len(text.strip()) < 80:
         raise ValueError("Couldn't find much text in that file. Try a clearer photo, or upload the PDF/Word file.")

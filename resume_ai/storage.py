@@ -16,8 +16,8 @@ set - one table, one partition per user:
 
 Without DATA_TABLE it falls back to JSON files in S3 (meta.json / session.json / profile.json).
 
-Session "kind": "generated" (built in the app), "original" (an uploaded resume as-is) or
-"improved" (the reviewed/enhanced version of an uploaded original).
+Session "kind": "generated" (built in the app), "original" (an uploaded resume as-is),
+"improved" (the reviewed/enhanced version of an uploaded original) or "cover_letter".
 
 The user id always comes from a Cognito-verified sign-in (see accounts.py), never from the
 browser, so one user can't read another user's data.
@@ -298,6 +298,21 @@ def save_original(user_id: str, *, title: str, file_path: str, text: str, notes:
     return session_id
 
 
+def save_cover_letter(user_id: str, *, title: str, letter_text: str, jd: str, company: str, job: str,
+                      docx_path: str, pdf_path: str, review_md: str = "", session_id: str | None = None) -> str:
+    """Store a cover letter (its editable text + the Word/PDF built from it)."""
+    session_id = session_id or uuid.uuid4().hex
+    p = _prefix(user_id, session_id)
+    meta = {"session_id": session_id, "kind": "cover_letter",
+            "title": (title or "").strip()[:120] or (f"Cover letter - {company}" if company else "Cover letter"),
+            "job": job, "score": None, "saved_at": _now()}
+    body = {"kind": "cover_letter", "letter_text": letter_text, "jd": jd, "company": company, "review_md": review_md}
+    _put_file(p + "resume.docx", Path(docx_path).read_bytes(), _CTYPES[".docx"])
+    _put_file(p + "resume.pdf", Path(pdf_path).read_bytes(), _CTYPES[".pdf"])
+    _record_put(user_id, meta, body)
+    return session_id
+
+
 def find_original(user_id: str, file_sha: str) -> dict | None:
     """The saved original with this exact file content, if any (avoids duplicate uploads)."""
     return next((m for m in list_sessions(user_id) if m.get("kind") == "original" and m.get("file_sha") == file_sha), None)
@@ -314,6 +329,8 @@ def load_session(user_id: str, session_id: str) -> dict:
     meta, d = _record_get(user_id, session_id)
     if d.get("kind") == "original":
         return {**d, "file_ext": meta.get("file_ext", "")}
+    if d.get("kind") == "cover_letter":
+        return {**d, "title": meta.get("title", "")}
     return {
         "kind": d.get("kind", "generated"), "review": d.get("review"),
         "draft": ResumeDraft.model_validate(d["draft"]),
@@ -402,7 +419,7 @@ def export_all(user_id: str, out_dir: Path) -> str | None:
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for m in sessions:
             p = _prefix(user_id, m["session_id"])
-            label = {"original": "Original", "improved": "Improved"}.get(m.get("kind"), "Resume")
+            label = {"original": "Original", "improved": "Improved", "cover_letter": "Cover letter"}.get(m.get("kind"), "Resume")
             stem = re.sub(r"[^\w\- ]+", "", f"{m.get('saved_at', '')[:10]} {label} - {m.get('title', 'resume')}").strip()[:90]
             files = ([("original" + m["file_ext"], m["file_ext"])] if m.get("kind") == "original"
                      else [("resume.docx", ".docx"), ("resume.pdf", ".pdf")])

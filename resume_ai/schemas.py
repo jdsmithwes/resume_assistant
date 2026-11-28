@@ -111,3 +111,37 @@ class ResumeReview(BaseModel):
     gaps_and_questions: list[str] = Field(
         description="Things that would strengthen the resume but need real information from the candidate "
                     "(missing metrics, dates, common industry skills not shown). Never fabricate these.")
+
+
+# ---------------------------------------------------------------------------
+# Cover letters
+# ---------------------------------------------------------------------------
+class CoverLetter(BaseModel):
+    greeting: str = Field(description="e.g. 'Dear Hiring Manager,' or 'Dear Ms. Rivera,' when a name was given.")
+    paragraphs: list[str] = Field(description="3-4 body paragraphs: opening, 1-2 evidence paragraphs, closing.")
+    sign_off: str = Field(description="e.g. 'Regards,' or 'Sincerely,'")
+    signature_name: str = Field(description="The candidate's full name, or empty if unknown.")
+
+
+class LetterIssue(BaseModel):
+    area: Literal["Opening", "Evidence & metrics", "Job match", "Tone & voice", "Length", "Structure", "Accuracy"]
+    priority: Literal["High", "Medium", "Low"]
+    finding: str = Field(description="What is wrong in the ORIGINAL letter, specific and concrete.")
+    fix_applied: str = Field(description="What the new version changed. If it needs facts the candidate hasn't given, "
+                                         "say 'needs your input - see Worth adding'. Never mention internal field names.")
+
+
+class MatchPoint(BaseModel):
+    employer_need: str = Field(description="A specific need or requirement from the job description.")
+    evidence: str = Field(description="The candidate's real experience the letter uses to answer it (from their materials).")
+
+
+class CoverLetterResult(BaseModel):
+    review_summary: str = Field(description="2-3 sentences on the ORIGINAL letter's strengths and weaknesses. "
+                                            "Empty string when no original letter was given.")
+    issues: list[LetterIssue] = Field(default_factory=list, description="Problems in the original letter, most important "
+                                      "first. Empty when writing from scratch.")
+    match_points: list[MatchPoint] = Field(description="2-4 pairs showing how the letter answers the employer's top needs.")
+    letter: CoverLetter
+    gaps_and_questions: list[str] = Field(description="Facts that would strengthen the letter but need the candidate's "
+                                          "input (e.g. why this company, a missing metric). Never fabricate these.")

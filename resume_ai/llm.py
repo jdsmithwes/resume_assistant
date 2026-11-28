@@ -13,7 +13,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
 
-from .schemas import JobAnalysis, ResumeDraft, ResumeReview
+from .schemas import CoverLetterResult, JobAnalysis, ResumeDraft, ResumeReview
 
 load_dotenv()
 
@@ -212,4 +212,71 @@ def review_resume(resume_text: str, industry: str, years: str, target_role: str 
         "resume_text": resume_text,
         "job_context": (_job_context(jd_text, analysis) if (jd_text or analysis)
                         else "None - optimize for the industry and target role in general."),
+    })
+
+
+# ---------------------------------------------------------------------------
+# 5. Cover letters: review an existing one and/or tailor it to a job
+# ---------------------------------------------------------------------------
+_LETTER_SYSTEM = """You are an experienced recruiter and professional writer who helps job seekers write cover
+letters that hiring managers actually read.
+
+What a strong letter does:
+- Opens with one or two direct sentences tying the candidate's most relevant experience to this role. No
+  "I am writing to apply for..." and no "I am excited about the opportunity".
+- Proves fit with 2-3 concrete achievements, with numbers where the candidate gave them, each tied to a specific
+  need in the job description. It does not restate the resume line by line.
+- Mirrors the posting's own wording for skills and responsibilities the candidate genuinely has.
+- Closes with a short, confident line about what they would bring, plus a simple call to action.
+- 250-350 words, 3-4 paragraphs of varied length. Plain, natural language a person would say out loud: short
+  sentences, no corporate jargon or template phrases, no two sentences in a row starting the same way.
+  Use hyphens, never em dashes.
+- Sign-off: "Regards," unless the requested tone suggests "Sincerely,". Greeting uses the hiring manager's name
+  only if it was given; otherwise "Dear Hiring Manager,".
+
+Accuracy is non-negotiable. Use ONLY facts in the candidate's materials:
+- Never invent employers, titles, dates, numbers, tools, or reasons for wanting the job.
+- Attribute every achievement to the employer and role it actually came from; never merge results across jobs.
+  A skill or tool listed without an employer stays unattributed ("I also work in QuickBooks"), never
+  "from my work at <company>".
+- Present tense only for a role that is current ("Present"); past tense for every other role.
+- Never stretch durations, seniority, or scope. When something is ambiguous, leave it out.
+- If a strong letter needs something you don't have (why this company, a metric), write around it and add a
+  question to `gaps_and_questions`.
+The candidate reads everything you write: never mention internal field names; call that list "Worth adding"."""
+
+_LETTER_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", _LETTER_SYSTEM),
+    ("human",
+     "<candidate_materials>\n{materials}\n</candidate_materials>\n\n"
+     "<existing_cover_letter>\n{existing}\n</existing_cover_letter>\n\n"
+     "<target_job>\n{job_context}\n</target_job>\n\n"
+     "<company>{company}</company>\n<hiring_manager>{manager}</hiring_manager>\n"
+     "<tone>{tone}</tone>\n<extra_notes>{notes}</extra_notes>\n\n"
+     "{task}"),
+])
+
+
+def write_cover_letter(materials: str, jd_text: str = "", analysis: JobAnalysis | None = None, *,
+                       existing: str = "", company: str = "", manager: str = "", tone: str = "",
+                       notes: str = "", previous: str = "", revision_request: str = "") -> CoverLetterResult:
+    """Review + enhance an existing letter and/or tailor one to a job (or write one from scratch)."""
+    if previous and revision_request:
+        task = ("Here is the current version of the letter:\n<current_letter>\n" + previous + "\n</current_letter>\n"
+                f"Apply this change request: <change_request>{revision_request}</change_request>\n"
+                "Keep everything else that still works. Leave `issues` and `review_summary` empty.")
+    elif existing.strip():
+        task = ("Review the existing cover letter (strengths, and every problem with the fix you applied), then write "
+                "the improved version" + (", tailored to the target job." if (jd_text or analysis) else "."))
+    else:
+        task = "Write a new cover letter" + (" tailored to the target job." if (jd_text or analysis) else
+                                             " for the candidate's apparent target role.")
+    llm = get_llm("high", max_tokens=16000)
+    chain = _LETTER_PROMPT | llm.with_structured_output(CoverLetterResult, method="json_schema")
+    return chain.invoke({
+        "materials": materials, "existing": existing.strip() or "None provided.",
+        "job_context": (_job_context(jd_text, analysis) if (jd_text or analysis)
+                        else "None - no specific posting; keep it adaptable to the candidate's target role."),
+        "company": company or "Not stated.", "manager": manager or "Not stated.",
+        "tone": tone or "Confident and warm", "notes": notes or "None.", "task": task,
     })
