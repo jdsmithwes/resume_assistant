@@ -29,6 +29,10 @@ def deploy(name: str, overrides: dict[str, str]) -> dict[str, str]:
     declared = cfn.validate_template(TemplateBody=body)["Parameters"]
     try:
         current = cfn.describe_stacks(StackName=stack)["Stacks"][0]
+        while current["StackStatus"].endswith("_IN_PROGRESS") and current["StackStatus"] != "REVIEW_IN_PROGRESS":
+            print(f"{stack}: waiting for {current['StackStatus']} to finish...", flush=True)
+            time.sleep(15)
+            current = cfn.describe_stacks(StackName=stack)["Stacks"][0]
         if current["StackStatus"] == "ROLLBACK_COMPLETE":
             # A failed first create leaves an empty stack that can only be deleted, then created again.
             print(f"{stack}: removing the failed first attempt (it holds no resources)...", flush=True)
