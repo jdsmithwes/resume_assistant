@@ -1,0 +1,249 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Jam's Resume Tool - app: CloudFront (HTTPS) -> private VPC origin -> internal ALB (sticky)
+  -> ECS Fargate service with CPU auto-scaling. Requires the resume-assistant-foundation stack.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two subnets in different AZs (public subnets; tasks get a public IP for outbound calls)
+  CloudFrontPrefixListId:
+    Type: String
+    Description: ID of the com.amazonaws.global.cloudfront.origin-facing managed prefix list
+  CognitoUserPoolId:
+    Type: String
+  CognitoClientId:
+    Type: String
+  ResumeBucket:
+    Type: String
+    Default: resume-assistant-user-resumes-573509103721
+  DataTable:
+    Type: String
+    Default: resume-assistant-data
+  ResumeModel:
+    Type: String
+    Default: claude-opus-5-5
+  ImageTag:
+    Type: String
+    Default: latest
+  Cpu:
+    Type: String
+    Default: "1024"
+    AllowedValues: ["512", "1024", "2048"]
+  Memory:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["1024", "2048", "3072", "4096"]
+  MinTasks:
+    Type: Number
+    Default: 1
+  MaxTasks:
+    Type: Number
+    Default: 4
+  ConcurrentRequestsPerTask:
+    Type: Number
+    Default: 10
+    Description: Gradio events each task runs at once (Claude calls take 30-60s each)
+
+Resources:
+  # ---- Networking -------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: resume-assistant ALB - only CloudFront may connect
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, SourcePrefixListId: !Ref CloudFrontPrefixListId }
+      Tags: [{ Key: Name, Value: resume-assistant-alb }]
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: resume-assistant tasks - only the ALB may connect
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 7860, ToPort: 7860, SourceSecurityGroupId: !Ref AlbSecurityGroup }
+      Tags: [{ Key: Name, Value: resume-assistant-tasks }]
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: resume-assistant
+      Scheme: internal               # no public address; CloudFront reaches it privately
+      Type: application
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: "300" }   # long-lived Gradio streams
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: resume-assistant
+      TargetType: ip
+      Protocol: HTTP
+      Port: 7860
+      VpcId: !Ref VpcId
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        # Gradio keeps each visitor's state in one task's memory: keep visitors on the same task.
+        - { Key: stickiness.enabled, Value: "true" }
+        - { Key: stickiness.type, Value: lb_cookie }
+        - { Key: stickiness.lb_cookie.duration_seconds, Value: "86400" }
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+
+  # ---- CloudFront (HTTPS for visitors; private connection to the internal ALB) ----
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: resume-assistant-alb
+        Arn: !Ref LoadBalancer
+        HTTPPort: 80
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Jam's Resume Tool
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: alb
+            DomainName: !GetAtt LoadBalancer.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: alb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # Managed-CachingDisabled
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # Managed-AllViewer (cookies for stickiness)
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  # ---- ECS ----------------------------------------------------------------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: resume-assistant
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: resume-assistant
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref Cpu
+      Memory: !Ref Memory
+      RuntimePlatform: { OperatingSystemFamily: LINUX, CpuArchitecture: X86_64 }
+      ExecutionRoleArn: !ImportValue resume-assistant-ExecutionRoleArn
+      TaskRoleArn: !ImportValue resume-assistant-TaskRoleArn
+      ContainerDefinitions:
+        - Name: app
+          Image: !Sub
+            - "${Repo}:${ImageTag}"
+            - Repo: !ImportValue resume-assistant-RepositoryUri
+          Essential: true
+          PortMappings: [{ ContainerPort: 7860, Protocol: tcp }]
+          Environment:
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+            - { Name: COGNITO_USER_POOL_ID, Value: !Ref CognitoUserPoolId }
+            - { Name: COGNITO_CLIENT_ID, Value: !Ref CognitoClientId }
+            - { Name: RESUME_BUCKET, Value: !Ref ResumeBucket }
+            - { Name: DATA_TABLE, Value: !Ref DataTable }
+            - { Name: RESUME_MODEL, Value: !Ref ResumeModel }
+            - { Name: GRADIO_ROOT_PATH, Value: !Sub "https://${Distribution.DomainName}" }
+            - { Name: GRADIO_DEFAULT_CONCURRENCY_LIMIT, Value: !Ref ConcurrentRequestsPerTask }
+          Secrets:
+            - Name: ANTHROPIC_API_KEY
+              ValueFrom: !Sub
+                - "${Arn}:ANTHROPIC_API_KEY::"
+                - Arn: !ImportValue resume-assistant-AppSecretArn
+            - Name: APP_SECRET
+              ValueFrom: !Sub
+                - "${Arn}:APP_SECRET::"
+                - Arn: !ImportValue resume-assistant-AppSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !ImportValue resume-assistant-LogGroupName
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: Listener
+    Properties:
+      ServiceName: resume-assistant
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref MinTasks
+      TaskDefinition: !Ref TaskDefinition
+      HealthCheckGracePeriodSeconds: 120
+      PropagateTags: SERVICE
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }   # bad deploy -> automatic rollback
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED      # outbound to Claude/AWS APIs without a NAT gateway; inbound is ALB-only
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - { ContainerName: app, ContainerPort: 7860, TargetGroupArn: !Ref TargetGroup }
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub service/${Cluster}/${Service.Name}
+      MinCapacity: !Ref MinTasks
+      MaxCapacity: !Ref MaxTasks
+
+  CpuScaling:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: resume-assistant-cpu
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 60
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+        PredefinedMetricSpecification: { PredefinedMetricType: ECSServiceAverageCPUUtilization }
+
+Outputs:
+  AppUrl:
+    Description: Public HTTPS address of the app
+    Value: !Sub "https://${Distribution.DomainName}"
+  DistributionId:
+    Value: !Ref Distribution
+  LoadBalancerDns:
+    Value: !GetAtt LoadBalancer.DNSName

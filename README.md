@@ -54,3 +54,28 @@ doesn't support are listed as gaps rather than invented.
 
 Local index `by_saved_at` lists a user's sessions newest first. Files live in S3 under
 `users/<sub>/sessions/<id>/`.
+
+## Hosting (AWS) and CI/CD (GitHub Actions)
+
+```
+GitHub push to main ─▶ Actions: build image ─▶ smoke test ─▶ push to ECR ─▶ ECS rolling deploy
+                       (OIDC role, no stored AWS keys)
+
+Visitor ─HTTPS─▶ CloudFront ─private VPC origin─▶ internal ALB (sticky) ─▶ ECS Fargate (1-4 tasks, CPU autoscaling)
+                                                                            ├─ Cognito · DynamoDB · S3
+                                                                            └─ secrets from Secrets Manager
+```
+
+| Stack (`infra/`) | What it creates |
+|---|---|
+| `foundation.yaml` | ECR repo, log group, `resume-assistant/app` secret, ECS execution + task roles, GitHub OIDC deploy role |
+| `app.yaml` | security groups, internal ALB, CloudFront + VPC origin, ECS cluster/service/task, autoscaling |
+| `guard.yaml` | monthly AWS Budget on `project=resume-assistant`, SNS, guard Lambda, monthly restore schedule |
+
+Deploy or update a stack: `python infra/deploy.py <foundation|app|guard> [Key=Value ...]`.
+Day to day you only push to `main`; `.github/workflows/deploy.yml` ships it.
+
+**Budget guard** (default cap $80): owner emailed at 50% and 100%; users emailed at 50% and 75% to
+download their resumes (Account tab → "Download all my resumes"), and the app shows a banner; at 100% the
+service scales to zero until the 1st of the next month. Claude API usage is billed by Anthropic and is
+not included - set a spend limit in the Anthropic Console too.

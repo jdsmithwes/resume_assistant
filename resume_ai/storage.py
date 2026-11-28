@@ -320,3 +320,46 @@ def migrate_s3_records_to_dynamodb() -> list[str]:
                 update_profile(parts[1], **{k: v for k, v in prof.items() if k not in ("created_at", "updated_at")})
                 done.append(f"profile {parts[1][:8]}…")
     return done
+
+
+# ---------------------------------------------------------------------------
+# App status (written by the budget guard Lambda) and "download everything"
+# ---------------------------------------------------------------------------
+def get_app_status() -> dict:
+    """{'level': 'ok' | 'warn' | 'paused', 'message': str} for the current month."""
+    if not using_dynamodb():
+        return {"level": "ok", "message": ""}
+    item = _table().get_item(Key={"pk": "APP", "sk": "STATUS"}).get("Item") or {}
+    if item.get("month") != datetime.now(timezone.utc).strftime("%Y-%m"):
+        return {"level": "ok", "message": ""}
+    return {"level": item.get("level", "ok"), "message": item.get("message", "")}
+
+
+def export_all(user_id: str, out_dir: Path) -> str | None:
+    """Zip every saved file for this user. Returns the zip path, or None if there's nothing saved."""
+    import zipfile
+    sessions = list_sessions(user_id)
+    if not sessions:
+        return None
+    s3, bucket = _s3(), _bucket()
+    dest_dir = Path(out_dir) / user_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = dest_dir / f"my_resumes_{datetime.now(timezone.utc):%Y-%m-%d}.zip"
+    used: set[str] = set()
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for m in sessions:
+            p = _prefix(user_id, m["session_id"])
+            label = {"original": "Original", "improved": "Improved"}.get(m.get("kind"), "Resume")
+            stem = re.sub(r"[^\w\- ]+", "", f"{m.get('saved_at', '')[:10]} {label} - {m.get('title', 'resume')}").strip()[:90]
+            files = ([("original" + m["file_ext"], m["file_ext"])] if m.get("kind") == "original"
+                     else [("resume.docx", ".docx"), ("resume.pdf", ".pdf")])
+            for key, ext in files:
+                name, n = f"{stem}{ext}", 2
+                while name in used:
+                    name, n = f"{stem} ({n}){ext}", n + 1
+                used.add(name)
+                try:
+                    zf.writestr(name, s3.get_object(Bucket=bucket, Key=p + key)["Body"].read())
+                except s3.exceptions.NoSuchKey:
+                    continue
+    return str(zip_path)

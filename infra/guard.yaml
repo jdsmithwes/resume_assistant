@@ -1,0 +1,231 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Jam's Resume Tool - budget guard. Monthly AWS Budget on resources tagged project=resume-assistant.
+  Owner email at 50% and 100% of MonthlyLimit. Users emailed at 50% and 75% to save their documents
+  (they lose access when the app is paused). At 100% the ECS service is scaled to zero; it restarts on the 1st of the month.
+  Note: Claude API usage is billed by Anthropic, not AWS, so it is NOT counted here.
+
+Parameters:
+  OwnerEmail:
+    Type: String
+    Description: Gets the AWS budget alert emails ($20 and $40)
+  SenderEmail:
+    Type: String
+    Description: SES-verified address user warnings are sent from
+  MonthlyLimit:
+    Type: Number
+    Default: 80
+    Description: Pause point in USD. Owner alerted at 50% and 100%; users warned at 50% and 75%.
+  CognitoUserPoolId:
+    Type: String
+  DataTable:
+    Type: String
+    Default: resume-assistant-data
+  AppUrl:
+    Type: String
+    Description: Public app address, included in user emails
+  MinTasks:
+    Type: Number
+    Default: 1
+  MaxTasks:
+    Type: Number
+    Default: 4
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: resume-assistant-budget
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: budgets.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId } }
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    DependsOn: AlertTopicPolicy
+    Properties:
+      Budget:
+        BudgetName: resume-assistant-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyLimit, Unit: USD }
+        CostFilters:
+          TagKeyValue: ["user:project$resume-assistant"]
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref OwnerEmail }
+            - { SubscriptionType: SNS, Address: !Ref AlertTopic }
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 75, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref AlertTopic }
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref OwnerEmail }
+            - { SubscriptionType: SNS, Address: !Ref AlertTopic }
+
+  GuardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: resume-assistant-budget-guard
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [lambda.amazonaws.com, scheduler.amazonaws.com] }
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: guard
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [ecs:UpdateService, ecs:DescribeServices]
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/resume-assistant/resume-assistant
+              - Effect: Allow
+                Action: [application-autoscaling:RegisterScalableTarget, application-autoscaling:DescribeScalableTargets]
+                Resource: "*"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DataTable}
+              - Effect: Allow
+                Action: cognito-idp:ListUsers
+                Resource: !Sub arn:aws:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${CognitoUserPoolId}
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource: "*"
+                Condition: { StringEquals: { "ses:FromAddress": !Ref SenderEmail } }
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:resume-assistant-budget-guard
+
+  GuardFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: resume-assistant-budget-guard
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt GuardRole.Arn
+      Environment:
+        Variables:
+          DATA_TABLE: !Ref DataTable
+          USER_POOL_ID: !Ref CognitoUserPoolId
+          SENDER: !Ref SenderEmail
+          APP_URL: !Ref AppUrl
+          LIMIT: !Ref MonthlyLimit
+          MIN_TASKS: !Ref MinTasks
+          MAX_TASKS: !Ref MaxTasks
+      Tags: [{ Key: project, Value: resume-assistant }]
+      Code:
+        ZipFile: |
+          import os, re, datetime, boto3
+          E = os.environ
+          ecs, aas = boto3.client("ecs"), boto3.client("application-autoscaling")
+          ses, cog = boto3.client("sesv2"), boto3.client("cognito-idp")
+          tbl = boto3.resource("dynamodb").Table(E["DATA_TABLE"])
+          KEY = {"pk": "APP", "sk": "STATUS"}
+          def month(): return datetime.datetime.utcnow().strftime("%Y-%m")
+          def status():
+              s = tbl.get_item(Key=KEY).get("Item") or {}
+              return s if s.get("month") == month() else {"month": month(), "notified": []}
+          def save(s, level, msg):
+              tbl.put_item(Item={**KEY, **s, "level": level, "message": msg,
+                                 "updated_at": datetime.datetime.utcnow().isoformat(timespec="seconds")})
+          def scale(n_min, n_max, desired):
+              aas.register_scalable_target(ServiceNamespace="ecs", ScalableDimension="ecs:service:DesiredCount",
+                  ResourceId="service/resume-assistant/resume-assistant", MinCapacity=n_min, MaxCapacity=n_max)
+              ecs.update_service(cluster="resume-assistant", service="resume-assistant", desiredCount=desired)
+          def emails():
+              kw = {"UserPoolId": E["USER_POOL_ID"], "AttributesToGet": ["email"]}
+              while True:
+                  r = cog.list_users(**kw)
+                  for u in r["Users"]:
+                      if u.get("UserStatus") == "CONFIRMED":
+                          yield from (a["Value"] for a in u.get("Attributes", []) if a["Name"] == "email")
+                  if not r.get("PaginationToken"): return
+                  kw["PaginationToken"] = r["PaginationToken"]
+          def warn_users(amount):
+              subj = "Jam's Resume Tool: please save your resumes"
+              body = (f"Hi,\n\nJam's Resume Tool has used ${amount} of its ${E['LIMIT']} monthly hosting budget. "
+                      "If it reaches the limit, the site pauses until the 1st of next month and you won't be able "
+                      "to open your saved resumes until then.\n\nTo keep a copy, sign in and use "
+                      f"'Download all my resumes' on the Account tab:\n{E['APP_URL']}\n\nThanks,\nJam")
+              sent = failed = 0
+              for to in emails():
+                  try:
+                      ses.send_email(FromEmailAddress=E["SENDER"], Destination={"ToAddresses": [to]},
+                                     Content={"Simple": {"Subject": {"Data": subj}, "Body": {"Text": {"Data": body}}}})
+                      sent += 1
+                  except Exception as e:
+                      failed += 1; print("email failed:", type(e).__name__, e)
+              print(f"user warnings: sent={sent} failed={failed}")
+          def handler(event, ctx):
+              s = status()
+              if event.get("action") == "restore":   # monthly schedule (or run by hand)
+                  scale(int(E["MIN_TASKS"]), int(E["MAX_TASKS"]), int(E["MIN_TASKS"]))
+                  save({"month": month(), "notified": []}, "ok", "")
+                  return "restored"
+              text = event["Records"][0]["Sns"]["Message"]
+              m = re.search(r"Alert Threshold:\s*>\s*\$([\d,.]+)", text) or re.search(r"greater than \$([\d,.]+)", text)
+              if not m: print("unrecognised message:", text[:500]); return "ignored"
+              amount = float(m.group(1).replace(",", ""))
+              limit = float(E["LIMIT"])
+              tier = "100" if amount >= limit else "75" if amount >= 0.75 * limit else "50"
+              if tier in s["notified"]: return "already handled"
+              s["notified"] = s["notified"] + [tier]
+              if tier == "100":
+                  scale(0, 0, 0)
+                  save(s, "paused", "The monthly hosting budget was reached, so the app is paused until the 1st.")
+              else:
+                  save(s, "warn", f"This app has used ${amount:.0f} of its ${limit:.0f} monthly hosting budget. "
+                                  "If it reaches the limit it pauses until the 1st and saved resumes can't be opened "
+                                  "until then - download a copy from the Account tab.")
+                  warn_users(f"{amount:.0f}")
+              return f"handled {tier}%"
+
+  BudgetSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: lambda
+      Endpoint: !GetAtt GuardFunction.Arn
+
+  SnsInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GuardFunction
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref AlertTopic
+
+  MonthlyRestore:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: resume-assistant-monthly-restore
+      Description: Turn the app back on at the start of each budget month
+      ScheduleExpression: cron(5 0 1 * ? *)
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt GuardFunction.Arn
+        RoleArn: !GetAtt GuardRole.Arn
+        Input: '{"action": "restore"}'
+
+Outputs:
+  BudgetName:
+    Value: resume-assistant-monthly
+  GuardFunctionName:
+    Value: !Ref GuardFunction

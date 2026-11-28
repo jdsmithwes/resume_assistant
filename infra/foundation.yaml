@@ -1,0 +1,171 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Jam's Resume Tool - foundation: container registry, logs, secrets, ECS task roles and the
+  GitHub Actions deploy role (OIDC, no stored AWS keys). Deploy once; rarely changes.
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: jdsmithwes/resume_assistant
+    Description: owner/repo allowed to deploy (main branch only)
+  CreateGitHubOIDCProvider:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: false if this AWS account already has the token.actions.githubusercontent.com provider
+  ResumeBucket:
+    Type: String
+    Default: resume-assistant-user-resumes-573509103721
+  DataTable:
+    Type: String
+    Default: resume-assistant-data
+
+Conditions:
+  MakeOIDC: !Equals [!Ref CreateGitHubOIDCProvider, "true"]
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: resume-assistant
+      ImageScanningConfiguration: { ScanOnPush: true }
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"keep the last 20 images",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":20},
+            "action":{"type":"expire"}}]}
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/resume-assistant
+      RetentionInDays: 30
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  # ANTHROPIC_API_KEY starts as a placeholder - paste the real key in the Secrets Manager console.
+  # APP_SECRET (encrypts the "stay signed in" browser token) is generated here and never leaves AWS.
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: resume-assistant/app
+      Description: Runtime secrets for Jam's Resume Tool
+      GenerateSecretString:
+        SecretStringTemplate: '{"ANTHROPIC_API_KEY":"REPLACE_ME"}'
+        GenerateStringKey: APP_SECRET
+        PasswordLength: 48
+        ExcludePunctuation: true
+      Tags: [{ Key: project, Value: resume-assistant }]
+
+  # Used by ECS to pull the image, write logs and inject the secrets.
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: resume-assistant-ecs-execution
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-app-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref AppSecret }
+
+  # Used by the app itself: only its own S3 prefix and DynamoDB table. Cognito calls are unsigned.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: resume-assistant-ecs-task
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: app-data
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub arn:aws:s3:::${ResumeBucket}/users/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${ResumeBucket}
+                Condition: { StringLike: { "s3:prefix": ["users/*"] } }
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DataTable}
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DataTable}/index/*
+
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeOIDC
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList: [6938fd4d98bab03faadb97b34396831e3780aea1]
+
+  # GitHub Actions assumes this role (main branch of GitHubRepo only) to push images and redeploy.
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: resume-assistant-github-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - MakeOIDC
+                - !Ref GitHubOIDCProvider
+                - !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals: { "token.actions.githubusercontent.com:aud": sts.amazonaws.com }
+              StringLike: { "token.actions.githubusercontent.com:sub": !Sub "repo:${GitHubRepo}:ref:refs/heads/main" }
+      Policies:
+        - PolicyName: push-and-deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: ecr:GetAuthorizationToken, Resource: "*" }
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt Repository.Arn
+              - Effect: Allow
+                Action: [ecs:UpdateService, ecs:DescribeServices]
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/resume-assistant/*
+
+Outputs:
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+    Export: { Name: resume-assistant-RepositoryUri }
+  ExecutionRoleArn:
+    Value: !GetAtt ExecutionRole.Arn
+    Export: { Name: resume-assistant-ExecutionRoleArn }
+  TaskRoleArn:
+    Value: !GetAtt TaskRole.Arn
+    Export: { Name: resume-assistant-TaskRoleArn }
+  AppSecretArn:
+    Value: !Ref AppSecret
+    Export: { Name: resume-assistant-AppSecretArn }
+  LogGroupName:
+    Value: !Ref LogGroup
+    Export: { Name: resume-assistant-LogGroupName }
+  DeployRoleArn:
+    Description: Set as the AWS_DEPLOY_ROLE_ARN variable in the GitHub repo
+    Value: !GetAtt DeployRole.Arn

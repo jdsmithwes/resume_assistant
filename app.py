@@ -434,6 +434,30 @@ def _open_original(user, session_id, s):
             None, s["text"], "", "", [], *blanks)
 
 
+def on_download_all(user):
+    if user is None:
+        raise gr.Error("Sign in first.")
+    try:
+        path = storage.export_all(user.user_id, OUT_DIR)
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Couldn't build the download: {_friendly(e)}")
+    if not path:
+        raise gr.Error("You don't have any saved resumes yet.")
+    return gr.update(value=path, visible=True)
+
+
+def on_status():
+    """Banner shown to everyone when the hosting budget is running low."""
+    try:
+        st = storage.get_app_status() if ACCOUNTS_ON else {"level": "ok"}
+    except Exception:  # noqa: BLE001 - the banner must never break the page
+        traceback.print_exc()
+        st = {"level": "ok"}
+    if st.get("level") in ("warn", "paused") and st.get("message"):
+        return gr.update(value=f"⚠️ **Heads up:** {st['message']}", visible=True)
+    return gr.update(value="", visible=False)
+
+
 def on_delete(user, session_id, current_session_id):
     if user is None or not session_id:
         raise gr.Error("Pick a saved session.")
@@ -656,6 +680,7 @@ BRAND_CSS = """
 .jam-kicker { display:inline-block; font-size:.78rem; letter-spacing:.08em; text-transform:uppercase;
   color:#fbcfe8; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.15);
   padding:4px 10px; border-radius:999px; }
+.status-banner { background:#fff7ed; border:1px solid #fdba74; border-radius:12px; padding:10px 14px !important; }
 .tab-help { background: rgba(99,102,241,.07); border-left: 4px solid #6366f1; border-radius: 10px;
   padding: 10px 14px !important; margin-bottom: 6px; }
 .tab-help p { margin: 0; line-height: 1.5; }
@@ -682,6 +707,8 @@ with gr.Blocks(title=APP_NAME) as demo:
     saved_login = gr.BrowserState("", storage_key="resume_builder_login",
                                   secret=os.getenv("APP_SECRET") or None)
 
+
+    status_banner = gr.Markdown(visible=False, elem_classes="status-banner")
 
     # ---- Welcome: ask which device ------------------------------------------
     with gr.Column(visible=True) as welcome:
@@ -838,6 +865,8 @@ with gr.Blocks(title=APP_NAME) as demo:
                         open_btn = gr.Button("Open", variant="primary")
                         refresh_btn = gr.Button("Refresh list")
                         delete_btn = gr.Button("Delete", variant="stop")
+                    download_all_btn = gr.Button("⬇️ Download all my resumes (.zip)")
+                    download_all_file = gr.File(label="Your resumes", visible=False)
                     sign_out_btn = gr.Button("Sign out")
 
     PHONE_FIELDS = [f_name, f_email, f_phone, f_city, f_linkedin, f_title, f_company, f_dates, f_did,
@@ -866,6 +895,8 @@ with gr.Blocks(title=APP_NAME) as demo:
                   review_locked, review_col, rv_industry, rv_years]
     L = len(login_outs)
     demo.load(on_restore_login, [saved_login], login_outs)
+    demo.load(on_status, None, [status_banner])
+    download_all_btn.click(_soft(on_download_all, 1), [user_state], [download_all_file])
     sign_in_btn.click(_soft(on_sign_in, L), [acct_email, acct_pw], login_outs)
     acct_pw.submit(_soft(on_sign_in, L), [acct_email, acct_pw], login_outs)
     sign_up_btn.click(_soft(on_sign_up, 1), [acct_email, acct_pw], [code_acc])
