@@ -112,9 +112,14 @@ async function call(step, body) {
     throw new Error(e.name === 'TimeoutError' ? 'This took too long. Please try again.' : 'Could not reach the tailoring service. Check your connection and try again.');
   }
   if (response.status === 401 || response.status === 403) throw new Error('That access code was not accepted.');
-  const data = await response.json().catch(() => null);
+  const reply = await response.text().catch(() => '');
+  let data = null;
+  try { data = JSON.parse(reply); } catch { /* not the answer we expect, reported below */ }
   if (response.status === 400 && data?.error) throw new Error(data.error);
-  if (!response.ok || !data) throw new Error('Something went wrong while tailoring. Please try again.');
+  if (!response.ok || !data) {
+    const detail = String(data?.message || reply.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 150) || 'empty reply';
+    throw new Error(`Something went wrong while tailoring. Please try again. (Details: ${step}, ${response.status}, ${detail})`);
+  }
   return data;
 }
 
