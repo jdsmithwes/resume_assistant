@@ -19,6 +19,7 @@ Browser (site/)                                n8n (n8n/workflow.json)
   `app.js` runs the page and the score. Only the resume's text is sent to n8n, never the file.
 - `n8n/workflow.json`: the workflow, exported without credentials. It is a copy: after changing the workflow in n8n,
   export it again.
+- `infra/`: the AWS hosting (stack `resume-tailor-site`, tagged `project=resume-tailor`) and its deploy script.
 
 ## Honesty rules
 
@@ -34,8 +35,10 @@ Browser (site/)                                n8n (n8n/workflow.json)
 3. Create a **Header Auth** credential for this tool only, with the header name `X-Access-Code` and a value to share
    with the people using it. Select it in all three webhook nodes. If n8n filled in another project's key, replace it.
 4. Copy `site/config.example.js` to `site/config.js` and put in your n8n address. Git ignores `config.js`.
-5. Publish the workflow and host `site/` on any HTTPS static host.
-6. In the three webhook nodes, set the Allowed Origins option to the site's address.
+5. Host the page on AWS: `python resume-tailor/infra/deploy.py` creates a private S3 bucket behind CloudFront, uploads
+   `site/`, and prints the address. Run it again after changing anything in `site/` or `infra/`; GitHub does not deploy it.
+6. In the three webhook nodes, set the Allowed Origins option to that address.
+7. Publish the workflow.
 
 ## Good to know
 
