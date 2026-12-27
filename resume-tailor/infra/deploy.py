@@ -19,6 +19,10 @@ FILES = {
     "style.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "docx.js": "text/javascript; charset=utf-8",
+    "pdf.js": "text/javascript; charset=utf-8",
+    "vendor/pdf.min.mjs": "text/javascript; charset=utf-8",
+    "vendor/pdf.worker.min.mjs": "text/javascript; charset=utf-8",
+    "vendor/pdfjs-LICENSE.txt": "text/plain; charset=utf-8",
     "config.js": "text/javascript; charset=utf-8",
 }
 

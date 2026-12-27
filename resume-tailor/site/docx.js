@@ -9,13 +9,13 @@ const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
   for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
   return n >>> 0;
 });
-function crc32(bytes) {
+export function crc32(bytes) {
   let c = 0xffffffff;
   for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 
-async function pipe(bytes, transform) {
+export async function pipe(bytes, transform) {
   const stream = new Blob([bytes]).stream().pipeThrough(transform);
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
@@ -48,7 +48,7 @@ function readZip(buffer) {
   return entries;
 }
 
-function writeZip(entries) {
+export function writeZip(entries) {
   const parts = [], directory = [];
   let offset = 0, directorySize = 0;
   for (const e of entries) {
@@ -113,6 +113,9 @@ const isSafeToEdit = p =>
   !['hyperlink', 'fldChar', 'fldSimple', 'drawing', 'pict', 'ins', 'del', 'p'].some(tag => all(p, tag).length) &&
   !/[\t\n]/.test(paragraphText(p).trim());
 
+// A long paragraph straight after a "Summary" heading is the one non-bullet entry that may be rewritten.
+export const isSummary = (text, previousText) => text.length > 60 && SUMMARY_HEADING.test((previousText || '').trim());
+
 export async function openDocx(buffer) {
   const entries = readZip(buffer);
   const entry = entries.find(e => e.name === DOC_PATH);
@@ -130,7 +133,7 @@ export async function openDocx(buffer) {
   }).filter(p => p.text);
   const nodes = all(first, 'p');
   paragraphs.forEach((p, i) => {
-    p.summary = !p.bullet && p.text.length > 60 && SUMMARY_HEADING.test(paragraphs[i - 1]?.text || '') && isSafeToEdit(nodes[p.id]);
+    p.summary = !p.bullet && isSummary(p.text, paragraphs[i - 1]?.text) && isSafeToEdit(nodes[p.id]);
   });
 
   // changes: Map of paragraph id -> new text. Always starts again from the original file.

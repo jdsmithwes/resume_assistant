@@ -1,21 +1,22 @@
 # Resume Tailor
 
-Paste a job description and add a Word resume. A senior recruiter review and a keyword check guide the rewrite; you
-accept, edit or reject each change, answer a few questions to add the details only you know, and download the same
-Word file with its layout intact.
+Paste a job description and add a Word or PDF resume. A senior recruiter review and a keyword check guide the rewrite; you
+accept, edit or reject each change, answer a few questions to add the details only you know, and download a
+Word file. A Word upload keeps its layout; a PDF upload comes back as a new Word file with a simple layout.
 
 ## How it works
 
 ```
 Browser (site/)                                n8n (n8n/workflow.json)
- read .docx ──┬─ job description ───────────▶ analyze    keywords an ATS would search for
+ read file  ──┬─ job description ───────────▶ analyze    keywords an ATS would search for
               └─ job description + text ────▶ recruiter  first impression, angle, concerns, questions
  review ◀────── both results + text ────────▶ rewrite    summary and bullets, then checks for new claims
  answer questions ──────────────────────────▶ rewrite    works the answers in
  save .docx (score calculated here)
 ```
 
-- `site/`: plain HTML, CSS and JavaScript with no build step. `docx.js` reads and edits the Word file in the browser;
+- `site/`: plain HTML, CSS and JavaScript with no build step. `docx.js` reads and edits a Word file in the browser;
+  `pdf.js` reads a PDF and builds a new Word file from it, using Mozilla's pdf.js 6.5.438 (Apache-2.0) in `vendor/`;
   `app.js` runs the page and the score. Only the resume's text is sent to n8n, never the file.
 - `n8n/workflow.json`: the workflow, exported without credentials. It is a copy: after changing the workflow in n8n,
   export it again.
@@ -46,4 +47,6 @@ Browser (site/)                                n8n (n8n/workflow.json)
 - Successful live runs are not stored in n8n. Failed ones are, and they contain the resume text.
 - Entries containing links, tabs or tracked changes are left alone, to avoid damaging them. If an entry mixes
   formatting, such as a bold opening phrase, a rewrite uses the formatting of its longest part.
+- A PDF stores only positions on a page, so its lines and bullets are worked out from the layout. Multi-column PDFs may
+  come through in the wrong order. Scans, locked files, and PDFs whose letters are stored wrongly are refused with a reason.
 - The summary is found by its heading (Summary, Professional Summary, Profile and similar).

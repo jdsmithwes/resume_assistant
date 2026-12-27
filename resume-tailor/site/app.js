@@ -59,18 +59,21 @@ function saveResume() {
 }
 
 async function loadResume(name, buffer) {
-  const opened = await openDocx(buffer);
+  const pdf = /\.pdf$/i.test(name);
+  // The PDF reader is large, so it only loads when a PDF is used.
+  const opened = pdf ? await (await import('./pdf.js')).openPdf(buffer) : await openDocx(buffer);
   const count = opened.paragraphs.filter(p => p.bullet).length;
   if (!count) throw new Error('no bullets');
-  resume = { name, buffer, ...opened };
+  resume = { name, buffer, pdf, ...opened };
   $('fileName').textContent = name;
-  $('fileNote').textContent = `${count} bullet points found. Choose another file to replace it.`;
+  $('fileNote').textContent = `${count} bullet points found. ${pdf ? 'You will get a new Word file with a clean, simple layout.' : 'Your layout stays as it is.'} Choose another file to replace it.`;
+  $('pdfNote').hidden = !pdf;
 }
 async function takeFile(file) {
   $('error').textContent = '';
   if (!file) return;
-  if (!/\.docx$/i.test(file.name)) {
-    $('error').textContent = 'Please use a Word .docx file. In Pages, Google Docs or older Word, export or save as .docx first.';
+  if (!/\.(docx|pdf)$/i.test(file.name)) {
+    $('error').textContent = 'Please use a Word .docx or PDF file. In Pages, Google Docs or older Word, export or save as .docx first.';
     return;
   }
   if (file.size > MAX_FILE) { $('error').textContent = 'That file is over 3 MB. Remove large images and try again.'; return; }
@@ -78,9 +81,20 @@ async function takeFile(file) {
     await loadResume(file.name, await file.arrayBuffer());
     saveResume();
   } catch (e) {
-    $('error').textContent = e.message === 'no bullets'
-      ? 'No editable bullet points were found. Make sure your experience uses Word bullets.'
-      : 'That file could not be read. Open it in Word, save it as .docx again, and retry.';
+    const pdf = /\.pdf$/i.test(file.name);
+    if (e.message === 'no bullets') {
+      $('error').textContent = pdf ? 'No bullet points were found in that PDF. Try the Word version of your resume.'
+        : 'No editable bullet points were found. Make sure your experience uses Word bullets.';
+    } else if (e.message === 'no text') {
+      $('error').textContent = 'That PDF has no readable text, so it may be a scan or a picture. Use the Word version of your resume.';
+    } else if (e.message === 'damaged text') {
+      $('error').textContent = `Some letters in that PDF are stored wrongly (one word reads as "${e.example}"), and employers' systems may see the same thing. Use the Word version, and export a fresh PDF before you apply with it.`;
+    } else if (e.name === 'PasswordException') {
+      $('error').textContent = 'That PDF is locked with a password. Save an unlocked copy and try again.';
+    } else {
+      $('error').textContent = pdf ? 'That PDF could not be read. Export it again, or use the Word version of your resume.'
+        : 'That file could not be read. Open it in Word, save it as .docx again, and retry.';
+    }
   }
 }
 
@@ -277,7 +291,7 @@ $('download').addEventListener('click', async () => {
   try {
     const blob = await resume.save(chosenChanges());
     const tag = (result.job.company || result.job.job_title).replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_|_$/g, '').slice(0, 40);
-    const link = el('a', { href: URL.createObjectURL(blob), download: `${resume.name.replace(/\.docx$/i, '')}_${tag || 'tailored'}.docx` });
+    const link = el('a', { href: URL.createObjectURL(blob), download: `${resume.name.replace(/\.(docx|pdf)$/i, '')}_${tag || 'tailored'}.docx` });
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 10000);
   } catch {

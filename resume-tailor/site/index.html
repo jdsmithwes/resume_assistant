@@ -20,11 +20,11 @@
       <textarea id="job" required></textarea>
     </div>
     <div class="side">
-      <label for="file">Your resume (Word .docx)</label>
+      <label for="file">Your resume (Word or PDF)</label>
       <div id="drop" class="drop">
         <strong id="fileName">Drop your resume here, or choose a file</strong>
-        <span id="fileNote">Only your summary and bullet wording change. Your layout stays as it is.</span>
-        <input id="file" type="file" accept=".docx">
+        <span id="fileNote">Word files keep their layout. PDFs come back as a new Word file with a simple layout.</span>
+        <input id="file" type="file" accept=".docx,.pdf">
       </div>
       <label class="check"><input id="remember" type="checkbox"> Remember my resume in this browser</label>
       <label for="code">Access code</label>
@@ -75,6 +75,7 @@
       </div>
       <aside>
         <button id="download">Download Word file</button>
+        <p id="pdfNote" class="small" hidden>You started from a PDF, so this is a new Word file with a simple layout. Look it over before you send it.</p>
         <p id="saveError" role="alert"></p>
         <h2>Job keywords</h2>
         <ul id="keywords"></ul>
