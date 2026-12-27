@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Resume Tailor</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="band top">
+  <h1>Resume Tailor</h1>
+  <button id="restart" class="quiet" hidden>Start another job</button>
+</header>
+
+<main>
+  <form id="start" class="band">
+    <div class="job">
+      <label for="job">Paste the job description</label>
+      <textarea id="job" required></textarea>
+    </div>
+    <div class="side">
+      <label for="file">Your resume (Word .docx)</label>
+      <div id="drop" class="drop">
+        <strong id="fileName">Drop your resume here, or choose a file</strong>
+        <span id="fileNote">Only your summary and bullet wording change. Your layout stays as it is.</span>
+        <input id="file" type="file" accept=".docx">
+      </div>
+      <label class="check"><input id="remember" type="checkbox"> Remember my resume in this browser</label>
+      <label for="code">Access code</label>
+      <input id="code" type="password" autocomplete="current-password" required>
+      <button id="go" type="submit">Tailor my resume</button>
+      <p id="status" role="status"></p>
+      <p id="error" role="alert"></p>
+    </div>
+  </form>
+
+  <section id="review" hidden>
+    <div class="band score">
+      <div class="figures">
+        <p><b id="before"></b><span>Before</span></p>
+        <p class="now"><b id="after"></b><span>With your choices</span></p>
+      </div>
+      <div class="about">
+        <h2 id="jobTitle" tabindex="-1"></h2>
+        <p id="jobSummary"></p>
+        <p class="small">This is a keyword match for this posting, with must-haves counting most. Employers' systems each score differently, so use it to compare versions.</p>
+      </div>
+    </div>
+    <div class="band recruiter" id="recruiter">
+      <h2>What a senior recruiter sees</h2>
+      <div class="read">
+        <div><h3>First impression</h3><p id="impression"></p></div>
+        <div><h3>Your strongest angle</h3><p id="angle"></p></div>
+        <div><h3>What already works</h3><ul id="strengths"></ul></div>
+        <div><h3>What could hold you back</h3><dl id="concerns"></dl></div>
+      </div>
+    </div>
+    <div class="band columns">
+      <div>
+        <form id="answers" class="questions">
+          <h2>Answer any of these to stand out</h2>
+          <p class="small">The details only you know make the biggest difference. A sentence is enough, and estimates you can stand behind are fine.</p>
+          <div id="questions"></div>
+          <button id="improve" type="submit">Improve with my answers</button>
+          <p id="improveStatus" role="status"></p>
+          <p id="improveError" role="alert"></p>
+        </form>
+        <div class="bar">
+          <h2 id="count"></h2>
+          <button id="allOn" class="quiet">Use all new</button>
+          <button id="allOff" class="quiet">Keep all original</button>
+        </div>
+        <div id="bullets"></div>
+      </div>
+      <aside>
+        <button id="download">Download Word file</button>
+        <p id="saveError" role="alert"></p>
+        <h2>Job keywords</h2>
+        <ul id="keywords"></ul>
+      </aside>
+    </div>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

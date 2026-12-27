@@ -29,6 +29,9 @@ Gradio app that builds, reviews and tailors resumes and cover letters with Claud
 - `resume_ai/accounts.py`: Cognito sign-up / sign-in; `resume_ai/usage.py`: daily limits
 - `resume_ai/intake.py`: reading uploaded resumes plus ATS file checks
 
+- `resume-tailor/`: the planned replacement for this app, a static page backed by an n8n workflow. It is separate from
+  the Gradio app and does not deploy with it. See `resume-tailor/README.md`.
+
 ## Rules that matter
 - Never invent facts about the candidate. Anything the job wants that the person's materials
   don't support goes in "Worth adding (only if true)", never in the resume or letter.

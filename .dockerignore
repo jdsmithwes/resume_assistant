@@ -8,6 +8,7 @@ __pycache__/
 .git/
 .github/
 infra/
+resume-tailor/
 *.docx
 *.pdf
 .DS_Store

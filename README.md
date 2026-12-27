@@ -7,6 +7,8 @@ tailored to a job description, exported as **PDF** and **Word (.docx)**.
 with your own Claude API key - see [Run your own copy](#run-your-own-copy) (there's a
 [beginner's guide](docs/run-your-own-copy.md) too).
 
+> **Next version:** [`resume-tailor/`](resume-tailor/) is a simpler tool built on n8n, with a senior recruiter review.
+
 ## Run your own copy
 
 | Never done this before? | Comfortable with Docker or Python? |
