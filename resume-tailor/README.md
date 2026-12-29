@@ -20,18 +20,57 @@ Browser (site/)                                n8n (n8n/workflow.json)
 - `site/`: plain HTML, CSS and JavaScript with no build step. `docx.js` reads and edits a Word file in the browser;
   `pdf.js` reads a PDF and builds a new Word file from it, using Mozilla's pdf.js 6.5.438 (Apache-2.0) in `vendor/`;
   `app.js` runs the page and the score. Only the resume's text is sent to n8n, never the file.
+  `checks.js` works out verb style and years of experience and lists things worth tidying;
+  `evidence.js` reads the optional evidence notes and decides what may leave the browser.
 - `n8n/workflow.json`: the workflow, exported without credentials. It is a copy: after changing the workflow in n8n,
   export it again.
+- `tests/`: run `node --test resume-tailor/tests/*.mjs`. They use invented data and run the code inside `workflow.json`.
 - `infra/`: the AWS hosting (stack `resume-tailor-site`, tagged `project=resume-tailor`) and its deploy script.
 
 ## Honesty rules
 
-- The writer may use only the resume and the candidate's own answers. The recruiter's notes are direction, not facts.
+- The writer may use only the resume, the candidate's own answers and confirmed evidence notes. The recruiter's notes are direction, not facts.
 - After each rewrite, code (not AI) looks for numbers, and for tools or certifications named in the posting, that the
-  bullet and the answers do not contain. Those rewrites start switched off, with a warning.
+  bullet, the answers and confirmed facts about the same job do not contain. Those rewrites start switched off, with a
+  warning. "Seven" and "7" count as the same number.
+- **Ownership verbs.** "Helped" may not become "Led". Code warns when a rewrite uses a leadership word and neither the
+  bullet, an answer nor a confirmed fact about the same work supports it. It compares a word list, so it can warn needlessly.
+- **Dropped facts.** Each suggestion lists what it leaves out ("Leaves out: ..."). The writer reports these, and code adds
+  any number that went missing.
+- **Evidence notes.** Facts marked `ok` may be used, and only for the employer or project they belong to. Facts marked
+  `confirm` are shown as questions and are not sent until answered. Facts marked `do_not_use`, or with any other status,
+  never leave the browser, and neither do the gap details. Resume lines that seem to describe a held fact are not sent
+  either. They are listed under "Worth tidying" but stay in the resume until the candidate changes them.
 - Job requirements the resume does not support become questions.
 - Later rounds also send the wording in the uploaded file, so claims cannot grow a little with each rewrite. Suggestions
   that were not used are sent too, so they are not offered again. Anything the candidate types counts as their own account.
+
+## Evidence notes (optional)
+
+A `candidate-evidence.yaml` file holds true facts that are not on the resume. The page reads it from the candidate's
+computer. It is private: git ignores `candidate-evidence*.yaml`, so never commit one or put it in `site/`.
+
+```yaml
+jobs:
+  - employer: Example Freight      # as written on the resume
+    facts:
+      - fact: Planned routes for 3 depots
+        status: ok                 # ok, confirm or do_not_use
+projects:
+  - name: Example Store
+    label: personal project
+    facts:
+      - fact: Built a stock tracker in Python
+        status: confirm
+gap:
+  label: My own wording            # never sent; prompts see "Career Break"
+never_claim: [Certifications I do not hold]
+preferences: [Keep the summary to three lines]
+questions_worth_asking: [How large was the budget?]
+```
+
+"Save updated evidence notes" downloads a copy with newly confirmed facts marked `ok`. "Remember these files in this
+browser" also stores the notes in that browser, so leave it off on a shared computer.
 
 ## Set up
 
@@ -52,8 +91,12 @@ Browser (site/)                                n8n (n8n/workflow.json)
 - Entries containing links, tabs or tracked changes are left alone, to avoid damaging them. If an entry mixes
   formatting, such as a bold job title, a small edit keeps it; a full rewrite uses the formatting of its longest part.
 - Each round is two more Claude calls. The keywords are kept from the first round, so scores stay comparable.
-- Bullets are written to one line and one idea. Code marks any over 120 characters, and the writer must shorten or split
+- Bullets are written to one line and one idea. Code marks any over 115 characters, and the writer must shorten or split
   those. A line break inside a bullet starts another bullet, both in rewrites and in the page.
+- Verbs in the current job follow the resume's own style ("Lead" or "Leads") unless the candidate picks one. Years of
+  experience are calculated from the job dates; overlaps count once and gaps do not count.
+- Points under "Already decided?" are followed in later rounds and not raised again.
+- Facts about a job or project with no bullets on the resume cannot be added by the tool; the recruiter says where they fit.
 - Lines cannot be removed or moved in the page. Do that in Word.
 - A PDF stores only positions on a page, so its lines and bullets are worked out from the layout. Multi-column PDFs may
   come through in the wrong order. Scans, locked files, and PDFs whose letters are stored wrongly are refused with a reason.

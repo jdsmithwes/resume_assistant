@@ -1,10 +1,14 @@
 import { API } from './config.js';
 import { openDocx } from './docx.js';
+import { confirmFact, evidenceQuestions, factsForPrompt, hideGapLabel, isHeld, readEvidence } from './evidence.js';
+import { MAX_CHARS, findVerbStyle, reviewResume, yearsExperience } from './checks.js';
 
 const $ = id => document.getElementById(id);
 const WEIGHTS = { required: 3, preferred: 2, nice_to_have: 1 };
 const MAX_FILE = 3 * 1024 * 1024;
 
+// The candidate's private evidence notes, read from their computer. See evidence.js for what may leave the browser.
+let evidence = null;
 let resume = null; // { name, buffer, paragraphs, save }
 // { jobDescription, job, recruiter, before, lastRound, round, bullets, questions, answered, gapsAsked }
 // Each bullet: { id, original (from the file), current (wording chosen before this suggestion, if any),
@@ -57,13 +61,32 @@ const declinedWording = b => [...(b.declined || []), ...(b.pick !== 'new' && !(b
 // What the candidate typed themselves counts as their own account, so later rounds treat it as fact.
 const ownWording = b => (b.pick === 'own' ? b.own : b.pick === 'new' && b.edited ? newText(b) : b.pick === 'original' ? '' : b.source) || '';
 function currentParagraphs() {
+  if (!result) return forPrompt(resume.paragraphs);
   const changes = chosenChanges();
   const byId = new Map(result.bullets.map(b => [b.id, b]));
-  return resume.paragraphs.map(p => {
+  return forPrompt(resume.paragraphs.map(p => {
     const b = byId.get(p.id);
     return b ? { ...p, text: changes.get(p.id) ?? p.text, original: ownWording(b) || p.text, declined: declinedWording(b) } : p;
-  });
+  }));
 }
+// Lines that seem to describe something marked do_not_use never go to a prompt. They stay in the resume, unchanged.
+const forPrompt = list => list.filter(p => !isHeld(evidence, p.text)).map(p => ({
+  ...p,
+  ...(p.original && { original: isHeld(evidence, p.original) ? undefined : p.original }),
+  ...(p.declined && { declined: p.declined.filter(d => !isHeld(evidence, d)) }),
+}));
+// ---- What both prompts are told besides the resume ----
+const liveResume = () => { const c = chosenChanges(); return resume.paragraphs.map(p => ({ ...p, text: c.get(p.id) ?? p.text })); };
+const verbStyle = () => ($('verbStyle').value === 'auto' ? findVerbStyle(resume.paragraphs) : $('verbStyle').value);
+const decisions = () => $('decisions').value.split('\n').map(oneLine).filter(Boolean);
+const evidenceSettings = () => (evidence ? {
+  evidence: factsForPrompt(evidence, resume.paragraphs), neverClaim: evidence.neverClaim, preferences: evidence.preferences, angles: evidence.angles,
+} : {});
+const writerSettings = () => ({
+  ...evidenceSettings(),
+  verbStyle: verbStyle(), maxChars: MAX_CHARS, yearsExperience: yearsExperience(resume.paragraphs), decisions: decisions(),
+});
+
 // Adds suggestions on top of the wording in use, so nothing already chosen is lost.
 function addSuggestions(bullets) {
   const changes = chosenChanges();
@@ -93,7 +116,9 @@ const store = {
   drop(key) { try { localStorage.removeItem(key); } catch { /* storage is blocked, nothing saved */ } },
 };
 function saveResume() {
-  if (!resume || !$('remember').checked) return store.drop('resume');
+  const keep = $('remember').checked;
+  if (evidence && keep) store.set('evidence', evidence.source); else store.drop('evidence');
+  if (!resume || !keep) return store.drop('resume');
   let binary = '';
   for (const b of new Uint8Array(resume.buffer)) binary += String.fromCharCode(b);
   if (!store.set('resume', JSON.stringify({ name: resume.name, data: btoa(binary) }))) {
@@ -112,6 +137,24 @@ async function loadResume(name, buffer) {
   $('fileName').textContent = name;
   $('fileNote').textContent = `${count} bullet points found. ${pdf ? 'You will get a new Word file with a clean, simple layout.' : 'Your layout stays as it is.'} Choose another file to replace it.`;
   $('pdfNote').hidden = !pdf;
+}
+function setEvidence(source) {
+  evidence = readEvidence(source);
+  const { facts, toConfirm, held } = evidence;
+  $('evidenceNote').textContent = `${facts.length} ${facts.length === 1 ? 'fact' : 'facts'} ready to use, ${toConfirm.length} to confirm with you, ${held.length} held back. Facts marked do_not_use and your gap details are never sent.`;
+}
+async function takeEvidence(file) {
+  if (!file) return;
+  $('error').textContent = '';
+  try {
+    setEvidence(await file.text());
+    saveResume();
+  } catch (e) {
+    evidence = null;
+    store.drop('evidence');
+    $('evidenceFile').value = $('evidenceNote').textContent = '';
+    $('error').textContent = e.says ? `Your evidence file was not loaded. Line ${e.line} ${e.says}.` : 'Your evidence file could not be read.';
+  }
 }
 async function takeFile(file) {
   $('error').textContent = '';
@@ -149,7 +192,7 @@ async function call(step, body) {
     response = await fetch(`${API}/${step}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Access-Code': $('code').value.trim() },
-      body: JSON.stringify(body),
+      body: JSON.stringify(hideGapLabel(evidence, body)),
       signal: AbortSignal.timeout(120000),
     });
   } catch (e) {
@@ -175,14 +218,15 @@ $('start').addEventListener('submit', async event => {
   $('go').disabled = true;
   try {
     $('status').textContent = 'Step 1 of 2: a senior recruiter is reading your resume against this job…';
-    const { paragraphs } = resume;
+    result = null;
+    const paragraphs = currentParagraphs();
     const [job, recruiter] = await Promise.all([
       call('analyze', { jobDescription }),
-      call('recruiter', { jobDescription, paragraphs }),
+      call('recruiter', { jobDescription, paragraphs, ...evidenceSettings() }),
     ]);
     store.set('code', $('code').value.trim());
     $('status').textContent = 'Step 2 of 2: rewriting for the recruiter and the software. This can take a minute or so…';
-    const rewrite = await call('rewrite', { jobDescription, keywords: job.keywords, paragraphs, recruiter });
+    const rewrite = await call('rewrite', { jobDescription, keywords: job.keywords, paragraphs, recruiter, ...writerSettings() });
     result = null;
     const before = score(resumeText(), job.keywords);
     result = {
@@ -190,7 +234,8 @@ $('start').addEventListener('submit', async event => {
       bullets: [], questions: [], answered: [], gapsAsked: new Set(),
     };
     addSuggestions(rewrite.bullets);
-    result.questions = [...recruiter.questions, ...openGaps(rewrite.gaps)];
+    result.questions = [...recruiter.questions, ...openGaps(rewrite.gaps),
+      ...(evidence ? evidenceQuestions(evidence, jobDescription, job.keywords) : [])];
     showReview();
   } catch (e) {
     $('error').textContent = e.message;
@@ -201,7 +246,7 @@ $('start').addEventListener('submit', async event => {
 });
 
 // ---- Review screen ----
-const needsCheck = b => b.newNumbers.length > 0 || b.newTools.length > 0;
+const needsCheck = b => b.newNumbers.length > 0 || b.newTools.length > 0 || b.raisedOwnership?.length > 0;
 function markRemoved(original, rewritten) {
   const kept = new Set(rewritten.toLowerCase().match(/[a-z0-9]+/g) || []);
   return original.split(/(\s+)/).map(word => {
@@ -248,7 +293,9 @@ function bulletCard(b) {
   const flags = [];
   if (b.newNumbers.length) flags.push(`a number not in your resume entry (${b.newNumbers.join(', ')})`);
   if (b.newTools.length) flags.push(`a tool or certification not in your resume entry (${b.newTools.join(', ')})`);
+  if (b.raisedOwnership?.length) flags.push(`a bigger role than you described (“${b.raisedOwnership.join('”, “')}”)`);
   if (flags.length) card.append(el('p', { className: 'flag' }, `Check this one: it adds ${flags.join(' and ')}. Use it only if it is true.`));
+  if (b.droppedFacts?.length) card.append(el('p', { className: 'flag mild' }, `Leaves out: ${b.droppedFacts.join('; ')}.`));
   sync();
   b.sync = sync;
   b.fit = () => fit(area);
@@ -266,6 +313,7 @@ function updateScore() {
   $('count').textContent = `${suggested.filter(b => b.pick !== 'own' && chosenText(b) !== b.original).length} of ${suggested.length} rewrites in use`
     + (own ? `, plus ${own} of your own` : '');
   refreshDocument();
+  showFixes();
   $('keywords').replaceChildren(...job.keywords.map((k, i) => {
     const state = !now.found[i] ? 'missing' : before.found[i] ? 'had' : 'added';
     const label = { missing: k.importance === 'required' ? 'Missing, must-have' : 'Missing', had: 'Already there', added: 'Added' }[state];
@@ -319,6 +367,23 @@ function showDocument() {
   }));
   refreshDocument();
 }
+// Punctuation, repeats and mixed styles anywhere in the resume, checked again after every change.
+function showFixes() {
+  const style = verbStyle();
+  const held = liveResume().filter(p => isHeld(evidence, p.text))
+    .map(p => ({ id: p.id, text: 'Seems to describe something you marked do_not_use. It was not sent for rewriting, but it is still in your resume' }));
+  const found = [...held, ...reviewResume(liveResume(), style)];
+  $('styleAuto').textContent = `Match my resume (${findVerbStyle(resume.paragraphs) === 'third_person' ? '“Leads”' : '“Lead”'})`;
+  $('fixes').hidden = !found.length;
+  $('fixLink').textContent = found.length ? `${found.length} ${found.length === 1 ? 'thing' : 'things'} to tidy, or edit any line` : 'Edit any line yourself';
+  $('fixList').replaceChildren(...found.map(f => {
+    const line = lines.find(l => l.p.id === f.id);
+    const start = liveResume().find(p => p.id === f.id).text.slice(0, 60);
+    const go = line ? el('button', { type: 'button', className: 'link' }, 'Edit this line') : el('span', { className: 'small' }, 'Change this one in Word');
+    if (line) go.addEventListener('click', () => { line.area.focus(); line.area.scrollIntoView({ block: 'center' }); });
+    return el('li', {}, `${f.text}: `, el('q', {}, start), ' ', go);
+  }));
+}
 const lineText = p => chosenChanges().get(p.id) ?? p.text;
 function refreshDocument() {
   const changes = chosenChanges();
@@ -338,8 +403,26 @@ function showQuestions() {
   $('answers').hidden = !result.questions.length;
   $('questions').replaceChildren(...result.questions.map((q, i) => {
     q.area = el('textarea', { id: `answer-${i}`, rows: 1, maxLength: 1500, value: q.area?.value || '' });
-    return el('div', {}, el('label', { htmlFor: `answer-${i}` }, q.question), q.area);
+    const box = el('div', {}, el('label', { htmlFor: `answer-${i}` }, q.question));
+    if (q.confirm) {
+      if (q.hint) box.append(el('p', { className: 'small' }, `Your note: ${q.hint}`));
+      const yes = el('button', { type: 'button', className: 'link' }, 'Yes, as written');
+      yes.addEventListener('click', () => { q.area.value = q.confirm.fact; fit(q.area); });
+      box.append(q.area, yes);
+    } else box.append(q.area);
+    return box;
   }));
+}
+
+// Adds a concern to the list of settled points, which the candidate can edit.
+function settleButton(concern) {
+  const button = el('button', { type: 'button', className: 'link' }, 'Don’t raise again');
+  button.addEventListener('click', () => {
+    $('decisions').value = [...decisions(), `Settled: ${concern.issue}`].join('\n');
+    fit($('decisions'));
+    button.replaceWith(el('span', { className: 'small' }, 'Added to your decisions below'));
+  });
+  return button;
 }
 
 function showReview() {
@@ -349,7 +432,7 @@ function showReview() {
   $('impression').textContent = recruiter.first_impression;
   $('angle').textContent = recruiter.angle;
   $('strengths').replaceChildren(...recruiter.strengths.map(s => el('li', {}, s)));
-  $('concerns').replaceChildren(...(recruiter.concerns.length ? recruiter.concerns.flatMap(c => [el('dt', {}, c.issue), el('dd', {}, c.fix)])
+  $('concerns').replaceChildren(...(recruiter.concerns.length ? recruiter.concerns.flatMap(c => [el('dt', {}, c.issue), el('dd', {}, c.fix, ' ', settleButton(c))])
     : [el('dd', {}, 'Nothing serious for this job.')]));
   for (const id of ['improveStatus', 'improveError', 'againStatus', 'againError', 'saveError']) $(id).textContent = '';
   const count = bullets.filter(b => !b.manual && b.round === round).length;
@@ -378,12 +461,13 @@ $('answers').addEventListener('submit', async event => {
   try {
     const { bullets } = await call('rewrite', {
       jobDescription: current.jobDescription, keywords: current.job.keywords, recruiter: current.recruiter,
-      paragraphs: currentParagraphs(), answers, earlierAnswers: current.answered,
+      paragraphs: currentParagraphs(), answers, earlierAnswers: current.answered, ...writerSettings(),
     });
     if (result !== current) return; // they started another job meanwhile
     addSuggestions(bullets);
     if (bullets.length) {
       current.answered.push(...answers);
+      rememberConfirmed(answered);
       current.questions = current.questions.filter(q => !answered.includes(q));
     }
     showQuestions();
@@ -400,8 +484,24 @@ $('answers').addEventListener('submit', async event => {
   }
 });
 
+// A confirmed fact becomes "ok" in the evidence notes, so it is not asked again. The file itself changes only if saved.
+function rememberConfirmed(questions) {
+  if (!evidence) return;
+  let { source } = evidence;
+  for (const q of questions) if (q.confirm) source = confirmFact(source, q.confirm.fact, q.area.value);
+  if (source === evidence.source) return;
+  setEvidence(source);
+  saveResume();
+  $('saveEvidence').hidden = false;
+}
+$('saveEvidence').addEventListener('click', () => {
+  const link = el('a', { href: URL.createObjectURL(new Blob([evidence.source], { type: 'text/yaml' })), download: 'candidate-evidence.yaml' });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+});
+
 function setBusy(busy) {
-  for (const id of ['answers', 'bullets', 'bar', 'document']) $(id).inert = busy;
+  for (const id of ['answers', 'bullets', 'bar', 'document', 'settled']) $(id).inert = busy;
   for (const id of ['improve', 'again', 'download']) $(id).disabled = busy;
 }
 
@@ -411,6 +511,7 @@ $('again').addEventListener('click', async () => {
   const current = result;
   const { jobDescription, job } = current;
   const paragraphs = currentParagraphs();
+  const typed = current.questions.filter(q => q.area.value.trim());
   const answered = [...current.answered, ...typedAnswers()];
   const skipped = current.questions.filter(q => !q.area.value.trim());
   $('againError').textContent = '';
@@ -418,19 +519,22 @@ $('again').addEventListener('click', async () => {
   try {
     $('againStatus').textContent = 'Step 1 of 2: the recruiter is reading your improved resume…';
     const recruiter = await call('recruiter', {
-      jobDescription, paragraphs,
-      previous: { concerns: current.recruiter.concerns, answers: answered, skipped: skipped.map(q => q.question) },
+      jobDescription, paragraphs, decisions: decisions(),
+      previous: { concerns: current.recruiter.concerns, answers: answered, skipped: skipped.filter(q => !q.local).map(q => q.question) },
+      ...evidenceSettings(),
     });
     if (result !== current) return; // they started another job meanwhile
     $('againStatus').textContent = 'Step 2 of 2: looking for further improvements…';
     const rewrite = await call('rewrite', {
       jobDescription, keywords: job.keywords, recruiter, paragraphs, earlierAnswers: answered, round: current.round + 1,
+      ...writerSettings(),
     });
     if (result !== current) return;
     current.lastRound = score(resumeText(), job.keywords).percent;
     current.round += 1;
     current.recruiter = recruiter;
     current.answered = answered;
+    rememberConfirmed(typed);
     addSuggestions(rewrite.bullets);
     current.questions = [...recruiter.questions, ...skipped.filter(q => q.id === null), ...openGaps(rewrite.gaps)];
     showReview();
@@ -470,7 +574,7 @@ $('download').addEventListener('click', async () => {
 
 $('restart').addEventListener('click', () => {
   result = null;
-  $('job').value = '';
+  $('job').value = $('decisions').value = '';
   $('review').hidden = $('restart').hidden = true;
   $('start').hidden = false;
   $('job').focus();
@@ -478,11 +582,17 @@ $('restart').addEventListener('click', () => {
 
 // ---- Form setup ----
 $('file').addEventListener('change', e => takeFile(e.target.files[0]));
+$('evidenceFile').addEventListener('change', e => takeEvidence(e.target.files[0]));
 $('remember').addEventListener('change', saveResume);
+$('verbStyle').addEventListener('change', () => { if (result) showFixes(); });
 for (const type of ['dragenter', 'dragover']) $('drop').addEventListener(type, () => $('drop').classList.add('over'));
 for (const type of ['dragleave', 'drop']) $('drop').addEventListener(type, () => $('drop').classList.remove('over'));
 
 $('code').value = store.get('code') || '';
+const savedEvidence = store.get('evidence');
+if (savedEvidence) {
+  try { setEvidence(savedEvidence); $('remember').checked = true; } catch { store.drop('evidence'); }
+}
 const saved = store.get('resume');
 if (saved) {
   try {

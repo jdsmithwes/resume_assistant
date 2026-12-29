@@ -26,7 +26,10 @@
         <span id="fileNote">Word files keep their layout. PDFs come back as a new Word file with a simple layout.</span>
         <input id="file" type="file" accept=".docx,.pdf">
       </div>
-      <label class="check"><input id="remember" type="checkbox"> Remember my resume in this browser</label>
+      <label for="evidenceFile">Your evidence notes (optional)</label>
+      <input id="evidenceFile" type="file" accept=".yaml,.yml">
+      <p id="evidenceNote" class="small" role="status"></p>
+      <label class="check"><input id="remember" type="checkbox"> Remember these files in this browser</label>
       <label for="code">Access code</label>
       <input id="code" type="password" autocomplete="current-password" required>
       <button id="go" type="submit">Tailor my resume</button>
@@ -57,6 +60,11 @@
         <div><h3>What already works</h3><ul id="strengths"></ul></div>
         <div><h3>What could hold you back</h3><dl id="concerns"></dl></div>
       </div>
+      <div class="settled" id="settled">
+        <label for="decisions">Already decided? One per line</label>
+        <p class="small">The next round will follow these and not raise them again. For example: keep the label I chose for my career break.</p>
+        <textarea id="decisions" rows="2" maxlength="4000"></textarea>
+      </div>
     </div>
     <div class="band columns">
       <div>
@@ -77,6 +85,7 @@
         <section class="working" id="working">
           <h2>Your working resume</h2>
           <p class="small">This is the resume as it stands with your choices. Click any line to change it yourself, and press Enter inside a bullet to start another. Your edits count toward the score, the next round and the Word file. Lines in grey contain links, tabs or special formatting, so change those in Word.</p>
+          <div id="fixes" hidden><h3>Worth tidying</h3><ul id="fixList"></ul></div>
           <div id="document"></div>
         </section>
       </div>
@@ -84,9 +93,17 @@
         <button id="download">Download Word file</button>
         <p id="pdfNote" class="small" hidden>You started from a PDF, so this is a new Word file with a simple layout. Look it over before you send it.</p>
         <p id="saveError" role="alert"></p>
+        <button id="saveEvidence" class="quiet" hidden>Save updated evidence notes</button>
         <button id="again" class="quiet">Run another round</button>
         <p class="small">Sends the resume as it stands now, with your choices, edits and any answers you have typed, back to the recruiter for further improvements.</p>
-        <a class="small" href="#working">Edit any line yourself</a>
+        <a class="small" id="fixLink" href="#working">Edit any line yourself</a>
+        <label class="small" for="verbStyle">Verbs in your current job</label>
+        <select id="verbStyle">
+          <option value="auto" id="styleAuto">Match my resume</option>
+          <option value="base">Lead planning</option>
+          <option value="third_person">Leads planning</option>
+        </select>
+        <p class="small">A change here applies from the next round.</p>
         <p id="againStatus" role="status"></p>
         <p id="againError" role="alert"></p>
         <h2>Job keywords</h2>
