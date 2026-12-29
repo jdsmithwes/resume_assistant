@@ -217,10 +217,13 @@ async function writeWord(built, pageSize, changes) {
       (centered ? '<w:jc w:val="center"/>' : '');
     const changed = changes.get(p.id);
     const texts = p.runs.map(r => r.text);
-    const parts = changed !== undefined ? editRuns(texts, changed) : texts;
-    const runs = heading ? [{ text: changed ?? p.text }]
-      : p.runs.map((r, i) => ({ text: parts[i], bold: r.bold, italic: r.italic, size })).filter(r => r.text);
-    return `<w:p>${props ? `<w:pPr>${props}</w:pPr>` : ''}${runs.map(runXml).join('')}</w:p>`;
+    // A line break in changed text starts another bullet.
+    const versions = changed !== undefined ? changed.split('\n').map(line => editRuns(texts, line)) : [texts];
+    return versions.map(parts => {
+      const runs = heading ? [{ text: changed ?? p.text }]
+        : p.runs.map((r, i) => ({ text: parts[i], bold: r.bold, italic: r.italic, size })).filter(r => r.text);
+      return `<w:p>${props ? `<w:pPr>${props}</w:pPr>` : ''}${runs.map(runXml).join('')}</w:p>`;
+    }).join('');
   }).join('');
   const document = `${HEAD}<w:document ${NS}><w:body>${xml}<w:sectPr><w:pgSz w:w="${width}" w:h="${height}"/><w:pgMar w:top="${MARGIN}" w:right="${MARGIN}" w:bottom="${MARGIN}" w:left="${MARGIN}" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>`;
 

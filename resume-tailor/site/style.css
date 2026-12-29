@@ -55,7 +55,7 @@ fieldset { border: 0; border-bottom: 1px solid var(--line); margin: 0; padding: 
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .pair label { display: flex; gap: 10px; align-items: center; min-height: 32px; }
 .pair textarea { resize: none; overflow: hidden; }
-.pair .old { padding: 13px 0; }
+.pair .old { padding: 13px 0; white-space: pre-line; }
 .old del { color: var(--soft); }
 .off > .old, .off > textarea { opacity: .62; }
 .group { font-size: 18px; margin-top: 32px; }

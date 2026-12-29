@@ -52,7 +52,9 @@ Browser (site/)                                n8n (n8n/workflow.json)
 - Entries containing links, tabs or tracked changes are left alone, to avoid damaging them. If an entry mixes
   formatting, such as a bold job title, a small edit keeps it; a full rewrite uses the formatting of its longest part.
 - Each round is two more Claude calls. The keywords are kept from the first round, so scores stay comparable.
-- Lines can be reworded in the page, but not added, removed or moved. Do that in Word.
+- Bullets are written to one line and one idea. Code marks any over 120 characters, and the writer must shorten or split
+  those. A line break inside a bullet starts another bullet, both in rewrites and in the page.
+- Lines cannot be removed or moved in the page. Do that in Word.
 - A PDF stores only positions on a page, so its lines and bullets are worked out from the layout. Multi-column PDFs may
   come through in the wrong order. Scans, locked files, and PDFs whose letters are stored wrongly are refused with a reason.
 - The summary is found by its heading (Summary, Professional Summary, Profile and similar).

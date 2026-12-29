@@ -162,17 +162,33 @@ export async function openDocx(buffer) {
     p.summary = !p.bullet && isSummary(p.text, paragraphs[i - 1]?.text) && p.editable;
   });
 
-  // changes: Map of paragraph id -> new text. Always starts again from the original file.
+  // changes: Map of paragraph id -> new text, where a line break starts another bullet. Always starts again from the original file.
   async function save(changes) {
     const doc = parse();
     const nodes = all(doc, 'p');
     for (const [id, text] of changes) {
-      const runs = all(nodes[id], 't');
       const glyph = paragraphText(nodes[id]).match(GLYPH)?.[0] || '';
-      editRuns(runs.map(t => t.textContent), glyph.trimStart() + text).forEach((part, i) => {
-        runs[i].textContent = part;
-        runs[i].setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
-      });
+      // Each extra line becomes its own bullet: a copy of this one, without marks that must stay unique in the file.
+      const [first, ...extra] = text.split('\n');
+      const targets = [[nodes[id], first]];
+      for (const line of extra) {
+        const copy = nodes[id].cloneNode(true);
+        for (const n of [copy, ...copy.getElementsByTagName('*')]) {
+          for (const a of [...n.attributes]) if (/^(paraId|textId)$/.test(a.localName)) n.removeAttributeNode(a);
+        }
+        for (const tag of ['bookmarkStart', 'bookmarkEnd', 'commentRangeStart', 'commentRangeEnd', 'commentReference', 'sectPr']) {
+          for (const n of all(copy, tag)) n.remove();
+        }
+        targets.at(-1)[0].after(copy);
+        targets.push([copy, line]);
+      }
+      for (const [node, line] of targets) {
+        const runs = all(node, 't');
+        editRuns(runs.map(t => t.textContent), glyph.trimStart() + line).forEach((part, i) => {
+          runs[i].textContent = part;
+          runs[i].setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+        });
+      }
     }
     let out = new XMLSerializer().serializeToString(doc);
     if (!out.startsWith('<?xml')) out = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + out;

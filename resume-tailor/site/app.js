@@ -43,15 +43,19 @@ function resumeText() {
   const changes = chosenChanges();
   return resume.paragraphs.map(p => changes.get(p.id) ?? p.text).join('\n');
 }
-const tidy = text => text.trim().replace(/\s+/g, ' ');
-const chosenText = b => (b.pick === 'own' && b.own) || (b.pick === 'new' && tidy(b.rewritten)) || (b.pick !== 'original' && b.current) || b.original;
+const oneLine = text => text.trim().replace(/\s+/g, ' ');
+// Inside a bullet, a line break means a separate bullet. The page shows the extra ones with their own bullet mark.
+const tidy = text => text.split('\n').map(l => oneLine(l.replace(/^\s*(?:[•▪●]\s*|[-–]\s+)/, ''))).filter(Boolean).join('\n');
+const shown = text => text.replace(/\n/g, '\n• ');
+const newText = b => (b.summary ? oneLine(b.rewritten) : tidy(b.rewritten));
+const chosenText = b => (b.pick === 'own' && b.own) || (b.pick === 'new' && newText(b)) || (b.pick !== 'original' && b.current) || b.original;
 const chosenChanges = () => new Map((result?.bullets || [])
   .filter(b => chosenText(b) !== b.original).map(b => [b.id, chosenText(b)]));
 
 // The resume as it stands now, plus what later rounds need to stay truthful and avoid repeating themselves.
-const declinedWording = b => [...(b.declined || []), ...(b.pick !== 'new' && !(b.pick === 'own' && b.pickBefore === 'new') && b.rewritten.trim() ? [tidy(b.rewritten)] : [])];
+const declinedWording = b => [...(b.declined || []), ...(b.pick !== 'new' && !(b.pick === 'own' && b.pickBefore === 'new') && b.rewritten.trim() ? [newText(b)] : [])];
 // What the candidate typed themselves counts as their own account, so later rounds treat it as fact.
-const ownWording = b => (b.pick === 'own' ? b.own : b.pick === 'new' && b.edited ? tidy(b.rewritten) : b.pick === 'original' ? '' : b.source) || '';
+const ownWording = b => (b.pick === 'own' ? b.own : b.pick === 'new' && b.edited ? newText(b) : b.pick === 'original' ? '' : b.source) || '';
 function currentParagraphs() {
   const changes = chosenChanges();
   const byId = new Map(result.bullets.map(b => [b.id, b]));
@@ -210,12 +214,12 @@ const fit = area => { area.style.height = 'auto'; area.style.height = `${area.sc
 function bulletCard(b) {
   const card = el('fieldset');
   const name = `bullet-${b.id}`;
-  const area = el('textarea', { value: b.rewritten, rows: 1 });
+  const area = el('textarea', { value: shown(b.rewritten), rows: 1 });
   area.setAttribute('aria-label', 'New wording, editable');
   const options = [];
   const mine = el('p', { className: 'old' });
   const sync = () => {
-    mine.textContent = b.own || '';
+    mine.textContent = shown(b.own || '');
     for (const o of options) {
       if (o.pick === 'own') o.box.hidden = !b.own;
       o.radio.checked = b.pick === o.pick;
@@ -230,7 +234,7 @@ function bulletCard(b) {
     options.push({ pick, radio, box });
     return box;
   };
-  const oldText = text => el('p', { className: 'old' }, ...markRemoved(text, b.rewritten));
+  const oldText = text => el('p', { className: 'old' }, ...markRemoved(shown(text), b.rewritten));
   area.addEventListener('input', () => { b.rewritten = area.value; b.edited = true; fit(area); choose('new'); });
   if (b.summary) card.append(el('p', { className: 'tag' }, 'Professional summary'));
   card.append(el('div', { className: 'pair' },
@@ -285,7 +289,7 @@ function showBullets() {
 // ---- Working resume: every line as it stands, open to the candidate's own edits ----
 let lines = []; // [{ p, area, row, undo }]
 function setOwn(p, value) {
-  const text = tidy(value);
+  const text = p.bullet ? tidy(value) : oneLine(value);
   let b = result.bullets.find(x => x.id === p.id);
   if (!b) {
     if (!text || text === p.text) return;
@@ -308,7 +312,7 @@ function showDocument() {
     const row = el('div', { className: p.bullet ? 'line bullet' : 'line' }, area, undo);
     area.addEventListener('input', () => { setOwn(p, area.value); fit(area); updateScore(); });
     // Leaving a line empty brings back the wording it had.
-    area.addEventListener('blur', () => { area.value = lineText(p); fit(area); });
+    area.addEventListener('blur', () => { area.value = shown(lineText(p)); fit(area); });
     undo.addEventListener('click', () => { setOwn(p, ''); updateScore(); area.focus(); });
     lines.push({ p, area, row, undo });
     return row;
@@ -320,7 +324,7 @@ function refreshDocument() {
   const changes = chosenChanges();
   const own = new Set(result.bullets.filter(b => b.pick === 'own').map(b => b.id));
   for (const { p, area, row, undo } of lines) {
-    const text = changes.get(p.id) ?? p.text;
+    const text = shown(changes.get(p.id) ?? p.text);
     if (document.activeElement !== area && area.value !== text) { area.value = text; fit(area); }
     row.classList.toggle('changed', changes.has(p.id));
     undo.hidden = !own.has(p.id);
