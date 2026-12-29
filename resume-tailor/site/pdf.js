@@ -2,7 +2,7 @@
 // A PDF only stores where each piece of text sits on the page, so lines, wrapped
 // paragraphs and bullets are worked out here from position, size and font.
 import { getDocument, GlobalWorkerOptions, OPS } from './vendor/pdf.min.mjs';
-import { crc32, isSummary, pipe, writeZip } from './docx.js';
+import { crc32, isSummary, pipe, writeZip, editRuns } from './docx.js';
 
 GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
 
@@ -172,7 +172,8 @@ export async function openPdf(buffer) {
   const built = joinLines(body).map((p, id) => ({ ...p, id, text: p.runs.map(r => r.text).join('').replace(/ {2,}/g, ' ').trim() }));
   const paragraphs = built.filter(p => p.text).map(p => ({ id: p.id, text: p.text, bullet: !!p.bullet && !p.text.includes('\t') }));
   paragraphs.forEach((p, i) => {
-    p.summary = !p.bullet && !p.text.includes('\t') && isSummary(p.text, paragraphs[i - 1]?.text);
+    p.editable = !p.text.includes('\t');
+    p.summary = !p.bullet && p.editable && isSummary(p.text, paragraphs[i - 1]?.text);
   });
   return { paragraphs, save: changes => writeWord(built, pageSize, changes) };
 }
@@ -215,9 +216,14 @@ async function writeWord(built, pageSize, changes) {
       ((p.text.match(/\t/g) || []).length === 1 ? `<w:tabs><w:tab w:val="right" w:pos="${width - 2 * MARGIN}"/></w:tabs>` : '') +
       (centered ? '<w:jc w:val="center"/>' : '');
     const changed = changes.get(p.id);
-    const runs = changed !== undefined ? [{ text: changed }]
-      : heading ? [{ text: p.text }] : p.runs.map(r => ({ text: r.text, bold: r.bold, italic: r.italic, size }));
-    return `<w:p>${props ? `<w:pPr>${props}</w:pPr>` : ''}${runs.map(runXml).join('')}</w:p>`;
+    const texts = p.runs.map(r => r.text);
+    // A line break in changed text starts another bullet.
+    const versions = changed !== undefined ? changed.split('\n').map(line => editRuns(texts, line)) : [texts];
+    return versions.map(parts => {
+      const runs = heading ? [{ text: changed ?? p.text }]
+        : p.runs.map((r, i) => ({ text: parts[i], bold: r.bold, italic: r.italic, size })).filter(r => r.text);
+      return `<w:p>${props ? `<w:pPr>${props}</w:pPr>` : ''}${runs.map(runXml).join('')}</w:p>`;
+    }).join('');
   }).join('');
   const document = `${HEAD}<w:document ${NS}><w:body>${xml}<w:sectPr><w:pgSz w:w="${width}" w:h="${height}"/><w:pgMar w:top="${MARGIN}" w:right="${MARGIN}" w:bottom="${MARGIN}" w:left="${MARGIN}" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>`;
 

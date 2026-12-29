@@ -6,7 +6,11 @@ const WEIGHTS = { required: 3, preferred: 2, nice_to_have: 1 };
 const MAX_FILE = 3 * 1024 * 1024;
 
 let resume = null; // { name, buffer, paragraphs, save }
-let result = null; // { jobDescription, job, recruiter, before, bullets: [{ id, original, rewritten, use, ... }], questions }
+// { jobDescription, job, recruiter, before, lastRound, round, bullets, questions, answered, gapsAsked }
+// Each bullet: { id, original (from the file), current (wording chosen before this suggestion, if any),
+//   rewritten, own (typed by the candidate in the working resume), pick: 'original' | 'current' | 'new' | 'own',
+//   round, declined, manual (no suggestion, only the candidate's edit), ... }
+let result = null;
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -39,8 +43,48 @@ function resumeText() {
   const changes = chosenChanges();
   return resume.paragraphs.map(p => changes.get(p.id) ?? p.text).join('\n');
 }
+const oneLine = text => text.trim().replace(/\s+/g, ' ');
+// Inside a bullet, a line break means a separate bullet. The page shows the extra ones with their own bullet mark.
+const tidy = text => text.split('\n').map(l => oneLine(l.replace(/^\s*(?:[•▪●]\s*|[-–]\s+)/, ''))).filter(Boolean).join('\n');
+const shown = text => text.replace(/\n/g, '\n• ');
+const newText = b => (b.summary ? oneLine(b.rewritten) : tidy(b.rewritten));
+const chosenText = b => (b.pick === 'own' && b.own) || (b.pick === 'new' && newText(b)) || (b.pick !== 'original' && b.current) || b.original;
 const chosenChanges = () => new Map((result?.bullets || [])
-  .filter(b => b.use && b.rewritten.trim()).map(b => [b.id, b.rewritten.trim().replace(/\s+/g, ' ')]));
+  .filter(b => chosenText(b) !== b.original).map(b => [b.id, chosenText(b)]));
+
+// The resume as it stands now, plus what later rounds need to stay truthful and avoid repeating themselves.
+const declinedWording = b => [...(b.declined || []), ...(b.pick !== 'new' && !(b.pick === 'own' && b.pickBefore === 'new') && b.rewritten.trim() ? [newText(b)] : [])];
+// What the candidate typed themselves counts as their own account, so later rounds treat it as fact.
+const ownWording = b => (b.pick === 'own' ? b.own : b.pick === 'new' && b.edited ? newText(b) : b.pick === 'original' ? '' : b.source) || '';
+function currentParagraphs() {
+  const changes = chosenChanges();
+  const byId = new Map(result.bullets.map(b => [b.id, b]));
+  return resume.paragraphs.map(p => {
+    const b = byId.get(p.id);
+    return b ? { ...p, text: changes.get(p.id) ?? p.text, original: ownWording(b) || p.text, declined: declinedWording(b) } : p;
+  });
+}
+// Adds suggestions on top of the wording in use, so nothing already chosen is lost.
+function addSuggestions(bullets) {
+  const changes = chosenChanges();
+  const originals = new Map(resume.paragraphs.map(p => [p.id, p.text]));
+  const merged = new Map(result.bullets.map(b => [b.id, b]));
+  for (const b of bullets) {
+    const old = merged.get(b.id);
+    const current = changes.get(b.id) || '';
+    // Anything the checks flagged starts switched off, so it is only used on purpose.
+    const pick = !needsCheck(b) ? 'new' : current ? 'current' : 'original';
+    merged.set(b.id, { ...b, original: originals.get(b.id), current, pick, round: result.round,
+      declined: old ? declinedWording(old) : [], source: old ? ownWording(old) : '' });
+  }
+  result.bullets = [...merged.values()].sort((a, b) => a.id - b.id);
+}
+const openGaps = gaps => gaps.filter(g => !result.gapsAsked.has(g.keyword.toLowerCase())).map(g => {
+  result.gapsAsked.add(g.keyword.toLowerCase());
+  return { id: null, question: g.question };
+});
+const typedAnswers = () => result.questions.filter(q => q.area.value.trim())
+  .map(q => ({ id: q.id, question: q.question, answer: q.area.value.trim() }));
 
 // ---- Remembering the resume and access code in this browser only ----
 const store = {
@@ -141,12 +185,12 @@ $('start').addEventListener('submit', async event => {
     const rewrite = await call('rewrite', { jobDescription, keywords: job.keywords, paragraphs, recruiter });
     result = null;
     const before = score(resumeText(), job.keywords);
-    // Anything the checks flagged starts switched off, so it is only used on purpose.
     result = {
-      jobDescription, job, recruiter, before,
-      bullets: rewrite.bullets.map(b => ({ ...b, use: !needsCheck(b) })),
-      questions: [...recruiter.questions, ...rewrite.gaps.map(g => ({ id: null, question: g.question }))],
+      jobDescription, job, recruiter, before, lastRound: null, round: 1,
+      bullets: [], questions: [], answered: [], gapsAsked: new Set(),
     };
+    addSuggestions(rewrite.bullets);
+    result.questions = [...recruiter.questions, ...openGaps(rewrite.gaps)];
     showReview();
   } catch (e) {
     $('error').textContent = e.message;
@@ -170,24 +214,40 @@ const fit = area => { area.style.height = 'auto'; area.style.height = `${area.sc
 function bulletCard(b) {
   const card = el('fieldset');
   const name = `bullet-${b.id}`;
-  const keep = el('input', { type: 'radio', name, id: `${name}-old` });
-  const use = el('input', { type: 'radio', name, id: `${name}-new` });
-  const area = el('textarea', { value: b.rewritten, rows: 1 });
+  const area = el('textarea', { value: shown(b.rewritten), rows: 1 });
   area.setAttribute('aria-label', 'New wording, editable');
-  const sync = () => { keep.checked = !b.use; use.checked = b.use; card.classList.toggle('keep', !b.use); };
-  const choose = value => { b.use = value; sync(); updateScore(); };
-  keep.addEventListener('change', () => choose(false));
-  use.addEventListener('change', () => choose(true));
-  area.addEventListener('input', () => { b.rewritten = area.value; fit(area); choose(true); });
+  const options = [];
+  const mine = el('p', { className: 'old' });
+  const sync = () => {
+    mine.textContent = shown(b.own || '');
+    for (const o of options) {
+      if (o.pick === 'own') o.box.hidden = !b.own;
+      o.radio.checked = b.pick === o.pick;
+      o.box.classList.toggle('off', b.pick !== o.pick);
+    }
+  };
+  const choose = pick => { b.pick = pick; sync(); updateScore(); };
+  const option = (pick, label, content) => {
+    const radio = el('input', { type: 'radio', name, id: `${name}-${pick}` });
+    radio.addEventListener('change', () => choose(pick));
+    const box = el('div', {}, el('label', {}, radio, label), content);
+    options.push({ pick, radio, box });
+    return box;
+  };
+  const oldText = text => el('p', { className: 'old' }, ...markRemoved(shown(text), b.rewritten));
+  area.addEventListener('input', () => { b.rewritten = area.value; b.edited = true; fit(area); choose('new'); });
   if (b.summary) card.append(el('p', { className: 'tag' }, 'Professional summary'));
   card.append(el('div', { className: 'pair' },
-    el('div', {}, el('label', {}, keep, 'Keep original'), el('p', { className: 'old' }, ...markRemoved(b.original, b.rewritten))),
-    el('div', {}, el('label', {}, use, 'Use new wording'), area)));
+    el('div', {},
+      ...(b.current ? [option('current', 'Keep current wording', oldText(b.current))] : []),
+      option('own', 'Use my own wording', mine),
+      option('original', b.current ? 'Go back to the original' : 'Keep original', oldText(b.original))),
+    option('new', b.round < result.round ? `Use round ${b.round} wording` : 'Use new wording', area)));
   const fresh = b.newKeywords.length ? ` New wording for your resume: ${b.newKeywords.join(', ')}.` : '';
   card.append(el('p', { className: 'note' }, b.reason + fresh));
   const flags = [];
-  if (b.newNumbers.length) flags.push(`a number not in the original (${b.newNumbers.join(', ')})`);
-  if (b.newTools.length) flags.push(`a tool or certification not in the original (${b.newTools.join(', ')})`);
+  if (b.newNumbers.length) flags.push(`a number not in your resume entry (${b.newNumbers.join(', ')})`);
+  if (b.newTools.length) flags.push(`a tool or certification not in your resume entry (${b.newTools.join(', ')})`);
   if (flags.length) card.append(el('p', { className: 'flag' }, `Check this one: it adds ${flags.join(' and ')}. Use it only if it is true.`));
   sync();
   b.sync = sync;
@@ -196,11 +256,16 @@ function bulletCard(b) {
 }
 
 function updateScore() {
-  const { job, before, bullets } = result;
+  const { job, before, lastRound, bullets } = result;
   const now = score(resumeText(), job.keywords);
   $('before').textContent = `${before.percent}%`;
   $('after').textContent = `${now.percent}%`;
-  $('count').textContent = `${bullets.filter(b => b.use).length} of ${bullets.length} rewrites in use`;
+  $('lastFigure').hidden = lastRound === null;
+  $('last').textContent = `${lastRound}%`;
+  const suggested = bullets.filter(b => !b.manual), own = bullets.filter(b => b.pick === 'own').length;
+  $('count').textContent = `${suggested.filter(b => b.pick !== 'own' && chosenText(b) !== b.original).length} of ${suggested.length} rewrites in use`
+    + (own ? `, plus ${own} of your own` : '');
+  refreshDocument();
   $('keywords').replaceChildren(...job.keywords.map((k, i) => {
     const state = !now.found[i] ? 'missing' : before.found[i] ? 'had' : 'added';
     const label = { missing: k.importance === 'required' ? 'Missing, must-have' : 'Missing', had: 'Already there', added: 'Added' }[state];
@@ -209,33 +274,93 @@ function updateScore() {
 }
 
 function showBullets() {
-  const { bullets } = result;
-  $('bullets').replaceChildren(...(bullets.length ? bullets.map(bulletCard)
-    : [el('p', {}, 'Your resume already fits this job well, so no rewrites are suggested.')]));
+  const { bullets, round } = result;
+  const cards = bullets.filter(b => !b.manual);
+  const fresh = cards.filter(b => b.round === round), earlier = cards.filter(b => b.round < round);
+  $('bullets').replaceChildren(
+    ...(fresh.length ? fresh.map(bulletCard) : [el('p', {}, round === 1
+      ? 'Your resume already fits this job well, so no rewrites are suggested.'
+      : 'No new rewrites this round. The wording you have is as strong as the facts allow, so new details from you are what would help now.')]),
+    ...(earlier.length ? [el('h3', { className: 'group' }, 'From earlier rounds'), ...earlier.map(bulletCard)] : []));
   updateScore();
-  bullets.forEach(b => b.fit());
+  cards.forEach(b => b.fit());
 }
+
+// ---- Working resume: every line as it stands, open to the candidate's own edits ----
+let lines = []; // [{ p, area, row, undo }]
+function setOwn(p, value) {
+  const text = p.bullet ? tidy(value) : oneLine(value);
+  let b = result.bullets.find(x => x.id === p.id);
+  if (!b) {
+    if (!text || text === p.text) return;
+    b = { id: p.id, original: p.text, current: '', rewritten: '', pick: 'original', manual: true, round: result.round };
+    result.bullets.push(b);
+  }
+  if (b.pick !== 'own') b.pickBefore = b.pick;
+  b.own = text;
+  b.pick = text ? 'own' : b.pickBefore;
+  if (b.pick === 'own' && b.manual && text === p.text) { b.own = ''; b.pick = 'original'; }
+  b.sync?.();
+}
+function showDocument() {
+  lines = [];
+  $('document').replaceChildren(...resume.paragraphs.map(p => {
+    if (!p.editable) return el('p', { className: 'line fixed', title: 'Change this line in Word' }, p.text.replace(/\t+/g, '   '));
+    const area = el('textarea', { rows: 1 });
+    area.setAttribute('aria-label', `Edit: ${p.text.slice(0, 60)}`);
+    const undo = el('button', { type: 'button', className: 'quiet', hidden: true }, 'Undo my edit');
+    const row = el('div', { className: p.bullet ? 'line bullet' : 'line' }, area, undo);
+    area.addEventListener('input', () => { setOwn(p, area.value); fit(area); updateScore(); });
+    // Leaving a line empty brings back the wording it had.
+    area.addEventListener('blur', () => { area.value = shown(lineText(p)); fit(area); });
+    undo.addEventListener('click', () => { setOwn(p, ''); updateScore(); area.focus(); });
+    lines.push({ p, area, row, undo });
+    return row;
+  }));
+  refreshDocument();
+}
+const lineText = p => chosenChanges().get(p.id) ?? p.text;
+function refreshDocument() {
+  const changes = chosenChanges();
+  const own = new Set(result.bullets.filter(b => b.pick === 'own').map(b => b.id));
+  for (const { p, area, row, undo } of lines) {
+    const text = shown(changes.get(p.id) ?? p.text);
+    if (document.activeElement !== area && area.value !== text) { area.value = text; fit(area); }
+    row.classList.toggle('changed', changes.has(p.id));
+    undo.hidden = !own.has(p.id);
+  }
+}
+const fitAll = () => {
+  result?.bullets.forEach(b => b.fit?.());
+  lines.forEach(l => fit(l.area));
+};
 function showQuestions() {
   $('answers').hidden = !result.questions.length;
   $('questions').replaceChildren(...result.questions.map((q, i) => {
-    q.area = el('textarea', { id: `answer-${i}`, rows: 1, maxLength: 1500 });
+    q.area = el('textarea', { id: `answer-${i}`, rows: 1, maxLength: 1500, value: q.area?.value || '' });
     return el('div', {}, el('label', { htmlFor: `answer-${i}` }, q.question), q.area);
   }));
 }
 
 function showReview() {
-  const { job, recruiter } = result;
+  const { job, recruiter, round, bullets } = result;
   $('jobTitle').textContent = [job.job_title, job.company].filter(Boolean).join(', ');
   $('jobSummary').textContent = job.summary;
   $('impression').textContent = recruiter.first_impression;
   $('angle').textContent = recruiter.angle;
   $('strengths').replaceChildren(...recruiter.strengths.map(s => el('li', {}, s)));
-  $('concerns').replaceChildren(...recruiter.concerns.flatMap(c => [el('dt', {}, c.issue), el('dd', {}, c.fix)]));
-  $('improveStatus').textContent = $('improveError').textContent = '';
+  $('concerns').replaceChildren(...(recruiter.concerns.length ? recruiter.concerns.flatMap(c => [el('dt', {}, c.issue), el('dd', {}, c.fix)])
+    : [el('dd', {}, 'Nothing serious for this job.')]));
+  for (const id of ['improveStatus', 'improveError', 'againStatus', 'againError', 'saveError']) $(id).textContent = '';
+  const count = bullets.filter(b => !b.manual && b.round === round).length;
+  $('roundNote').textContent = round === 1 ? '' : `Round ${round}: ${count || 'no'} new ${count === 1 ? 'suggestion' : 'suggestions'}. Your earlier choices are carried over.`;
+  $('recruiterTitle').textContent = round === 1 ? 'What a senior recruiter sees' : 'What a senior recruiter sees now';
   showQuestions();
   $('start').hidden = true;
   $('review').hidden = $('restart').hidden = false;
+  showDocument();
   showBullets();
+  fitAll();
   scrollTo(0, 0);
   $('jobTitle').focus();
 }
@@ -245,27 +370,23 @@ $('answers').addEventListener('submit', async event => {
   event.preventDefault();
   const current = result;
   const answered = current.questions.filter(q => q.area.value.trim());
+  const answers = typedAnswers();
   $('improveStatus').textContent = $('improveError').textContent = '';
   if (!answered.length) { $('improveError').textContent = 'Answer at least one question first.'; return; }
-  $('answers').inert = $('bullets').inert = true;
-  $('improve').disabled = true;
+  setBusy(true);
   $('improveStatus').textContent = 'Working your answers in…';
   try {
-    const chosen = chosenChanges();
     const { bullets } = await call('rewrite', {
       jobDescription: current.jobDescription, keywords: current.job.keywords, recruiter: current.recruiter,
-      paragraphs: resume.paragraphs.map(p => ({ ...p, text: chosen.get(p.id) ?? p.text })),
-      answers: answered.map(q => ({ id: q.id, question: q.question, answer: q.area.value.trim() })),
+      paragraphs: currentParagraphs(), answers, earlierAnswers: current.answered,
     });
     if (result !== current) return; // they started another job meanwhile
-    const originals = new Map(resume.paragraphs.map(p => [p.id, p.text]));
-    const merged = new Map(current.bullets.map(b => [b.id, b]));
-    for (const b of bullets) merged.set(b.id, { ...b, original: originals.get(b.id), use: !needsCheck(b) });
-    current.bullets = [...merged.values()].sort((a, b) => a.id - b.id);
-    if (bullets.length) current.questions = current.questions.filter(q => !answered.includes(q));
-    const unanswered = current.questions.map(q => q.area.value);
+    addSuggestions(bullets);
+    if (bullets.length) {
+      current.answered.push(...answers);
+      current.questions = current.questions.filter(q => !answered.includes(q));
+    }
     showQuestions();
-    current.questions.forEach((q, i) => { q.area.value = unanswered[i]; });
     showBullets();
     $('answers').hidden = false;
     $('improveStatus').textContent = bullets.length
@@ -275,21 +396,64 @@ $('answers').addEventListener('submit', async event => {
     $('improveStatus').textContent = '';
     $('improveError').textContent = e.message;
   } finally {
-    $('answers').inert = $('bullets').inert = false;
-    $('improve').disabled = false;
+    setBusy(false);
   }
 });
 
-function setAll(value) {
+function setBusy(busy) {
+  for (const id of ['answers', 'bullets', 'bar', 'document']) $(id).inert = busy;
+  for (const id of ['improve', 'again', 'download']) $(id).disabled = busy;
+}
+
+// Another round: the resume as it now stands gets a new recruiter review and a new set of rewrites.
+// The page only changes once both have worked, so a failed round loses nothing.
+$('again').addEventListener('click', async () => {
+  const current = result;
+  const { jobDescription, job } = current;
+  const paragraphs = currentParagraphs();
+  const answered = [...current.answered, ...typedAnswers()];
+  const skipped = current.questions.filter(q => !q.area.value.trim());
+  $('againError').textContent = '';
+  setBusy(true);
+  try {
+    $('againStatus').textContent = 'Step 1 of 2: the recruiter is reading your improved resume…';
+    const recruiter = await call('recruiter', {
+      jobDescription, paragraphs,
+      previous: { concerns: current.recruiter.concerns, answers: answered, skipped: skipped.map(q => q.question) },
+    });
+    if (result !== current) return; // they started another job meanwhile
+    $('againStatus').textContent = 'Step 2 of 2: looking for further improvements…';
+    const rewrite = await call('rewrite', {
+      jobDescription, keywords: job.keywords, recruiter, paragraphs, earlierAnswers: answered, round: current.round + 1,
+    });
+    if (result !== current) return;
+    current.lastRound = score(resumeText(), job.keywords).percent;
+    current.round += 1;
+    current.recruiter = recruiter;
+    current.answered = answered;
+    addSuggestions(rewrite.bullets);
+    current.questions = [...recruiter.questions, ...skipped.filter(q => q.id === null), ...openGaps(rewrite.gaps)];
+    showReview();
+  } catch (e) {
+    if (result === current) $('againError').textContent = e.message;
+  } finally {
+    $('againStatus').textContent = '';
+    setBusy(false);
+  }
+});
+
+function setAll(pick) {
   for (const b of result.bullets) {
-    b.use = value && !needsCheck(b);
+    if (b.pick === 'own' || b.manual) continue; // the candidate's own edits stay
+    if (pick === 'new' && needsCheck(b)) continue; // flagged wording is only ever chosen one at a time
+    b.pick = pick;
     b.sync();
   }
   updateScore();
 }
-$('allOn').addEventListener('click', () => setAll(true));
-$('allOff').addEventListener('click', () => setAll(false));
-addEventListener('resize', () => result?.bullets.forEach(b => b.fit()));
+$('allOn').addEventListener('click', () => setAll('new'));
+$('allOff').addEventListener('click', () => setAll('original'));
+addEventListener('resize', fitAll);
 
 $('download').addEventListener('click', async () => {
   $('saveError').textContent = '';

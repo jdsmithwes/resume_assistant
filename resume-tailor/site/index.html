@@ -39,16 +39,18 @@
     <div class="band score">
       <div class="figures">
         <p><b id="before"></b><span>Before</span></p>
+        <p id="lastFigure" hidden><b id="last"></b><span>Last round</span></p>
         <p class="now"><b id="after"></b><span>With your choices</span></p>
       </div>
       <div class="about">
         <h2 id="jobTitle" tabindex="-1"></h2>
+        <p id="roundNote" class="round"></p>
         <p id="jobSummary"></p>
         <p class="small">This is a keyword match for this posting, with must-haves counting most. Employers' systems each score differently, so use it to compare versions.</p>
       </div>
     </div>
     <div class="band recruiter" id="recruiter">
-      <h2>What a senior recruiter sees</h2>
+      <h2 id="recruiterTitle">What a senior recruiter sees</h2>
       <div class="read">
         <div><h3>First impression</h3><p id="impression"></p></div>
         <div><h3>Your strongest angle</h3><p id="angle"></p></div>
@@ -66,17 +68,27 @@
           <p id="improveStatus" role="status"></p>
           <p id="improveError" role="alert"></p>
         </form>
-        <div class="bar">
+        <div class="bar" id="bar">
           <h2 id="count"></h2>
           <button id="allOn" class="quiet">Use all new</button>
           <button id="allOff" class="quiet">Keep all original</button>
         </div>
         <div id="bullets"></div>
+        <section class="working" id="working">
+          <h2>Your working resume</h2>
+          <p class="small">This is the resume as it stands with your choices. Click any line to change it yourself, and press Enter inside a bullet to start another. Your edits count toward the score, the next round and the Word file. Lines in grey contain links, tabs or special formatting, so change those in Word.</p>
+          <div id="document"></div>
+        </section>
       </div>
       <aside>
         <button id="download">Download Word file</button>
         <p id="pdfNote" class="small" hidden>You started from a PDF, so this is a new Word file with a simple layout. Look it over before you send it.</p>
         <p id="saveError" role="alert"></p>
+        <button id="again" class="quiet">Run another round</button>
+        <p class="small">Sends the resume as it stands now, with your choices, edits and any answers you have typed, back to the recruiter for further improvements.</p>
+        <a class="small" href="#working">Edit any line yourself</a>
+        <p id="againStatus" role="status"></p>
+        <p id="againError" role="alert"></p>
         <h2>Job keywords</h2>
         <ul id="keywords"></ul>
       </aside>
