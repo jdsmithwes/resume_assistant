@@ -57,7 +57,10 @@ fieldset { border: 0; border-bottom: 1px solid var(--line); margin: 0; padding: 
 .pair textarea { resize: none; overflow: hidden; }
 .pair .old { padding: 13px 0; }
 .old del { color: var(--soft); }
-fieldset.keep textarea, fieldset:not(.keep) .old { opacity: .62; }
+.off > .old, .off > textarea { opacity: .62; }
+.group { font-size: 18px; margin-top: 32px; }
+.round { font-weight: 600; }
+.round:empty { display: none; }
 fieldset .note { margin-top: 8px; }
 fieldset .flag { color: var(--warn); font-weight: 600; font-size: 14px; margin-top: 8px; }
 
@@ -86,4 +89,19 @@ dd { margin: 0 0 12px; font-size: 15px; }
   #job { min-height: 260px; }
   aside { position: static; max-height: none; }
 }
-@media (max-width: 600px) { .pair, .read { grid-template-columns: minmax(0, 1fr); gap: 8px; } }
+@media (max-width: 600px) {
+  .figures { gap: 20px; }
+  .figures b { font-size: 40px; }
+  .pair, .read { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
+
+.working { margin-top: 40px; scroll-margin-top: 16px; }
+aside a { color: var(--main); }
+#document { margin-top: 14px; border: 1px solid var(--line); border-radius: 6px; padding: 14px; }
+.line { display: flex; gap: 8px; align-items: flex-start; padding-left: 10px; border-left: 3px solid transparent; }
+.line textarea { flex: 1; resize: none; overflow: hidden; padding: 5px 8px; background: none; border-color: transparent; }
+.line textarea:hover, .line textarea:focus { background: var(--field); border-color: var(--line); }
+.line.bullet::before { content: "\2022"; padding-top: 6px; margin-left: 8px; }
+.line.changed { border-left-color: var(--main); }
+.line.fixed { color: var(--soft); padding: 6px 8px 6px 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.line button { flex: none; font-size: 14px; padding: 4px 12px; }

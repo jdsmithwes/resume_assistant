@@ -108,6 +108,31 @@ function isListItem(p) {
   return /list\s*bullet/i.test(all(props, 'pStyle')[0]?.getAttributeNS(W, 'val') || '');
 }
 
+// Puts new wording into text that may be split into differently formatted parts. A small edit changes only the
+// words that differ; a full rewrite goes into the part that held most of the text, so it keeps the main formatting.
+export function editRuns(texts, wording) {
+  const old = texts.join('');
+  const next = old.match(/^\s*/)[0] + wording + (old.trim() ? old.match(/\s*$/)[0] : '');
+  const shortest = Math.min(old.length, next.length);
+  let start = 0, tail = 0;
+  while (start < shortest && old[start] === next[start]) start++;
+  while (tail < shortest - start && old.at(-1 - tail) === next.at(-1 - tail)) tail++;
+  const end = old.length - tail;
+  const small = start + tail >= old.length / 2;
+  const longest = texts.reduce((best, t, i) => (t.length > texts[best].length ? i : best), 0);
+  if (!small) return texts.map((t, i) => (i === longest ? next : ''));
+  let at = 0, placed = false;
+  return texts.map((t, i) => {
+    const from = at, to = at += t.length;
+    let out = t.slice(0, Math.max(0, start - from));
+    if (!placed && (start < to || (start === to && end === start) || i === texts.length - 1)) {
+      out += next.slice(start, next.length - tail);
+      placed = true;
+    }
+    return out + t.slice(Math.max(0, Math.min(t.length, end - from)));
+  });
+}
+
 // Links, fields, tabs and nested boxes would be damaged by swapping plain text in.
 const isSafeToEdit = p =>
   !['hyperlink', 'fldChar', 'fldSimple', 'drawing', 'pict', 'ins', 'del', 'p'].some(tag => all(p, tag).length) &&
@@ -133,7 +158,8 @@ export async function openDocx(buffer) {
   }).filter(p => p.text);
   const nodes = all(first, 'p');
   paragraphs.forEach((p, i) => {
-    p.summary = !p.bullet && isSummary(p.text, paragraphs[i - 1]?.text) && isSafeToEdit(nodes[p.id]);
+    p.editable = isSafeToEdit(nodes[p.id]);
+    p.summary = !p.bullet && isSummary(p.text, paragraphs[i - 1]?.text) && p.editable;
   });
 
   // changes: Map of paragraph id -> new text. Always starts again from the original file.
@@ -143,11 +169,10 @@ export async function openDocx(buffer) {
     for (const [id, text] of changes) {
       const runs = all(nodes[id], 't');
       const glyph = paragraphText(nodes[id]).match(GLYPH)?.[0] || '';
-      // Put the text in the run that held most of it, so it keeps the bullet's main formatting.
-      const main = runs.reduce((a, b) => (b.textContent.length > a.textContent.length ? b : a));
-      for (const t of runs) t.textContent = '';
-      main.textContent = glyph + text;
-      main.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+      editRuns(runs.map(t => t.textContent), glyph.trimStart() + text).forEach((part, i) => {
+        runs[i].textContent = part;
+        runs[i].setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+      });
     }
     let out = new XMLSerializer().serializeToString(doc);
     if (!out.startsWith('<?xml')) out = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + out;

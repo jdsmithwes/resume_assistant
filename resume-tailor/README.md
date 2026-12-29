@@ -12,6 +12,8 @@ Browser (site/)                                n8n (n8n/workflow.json)
               └─ job description + text ────▶ recruiter  first impression, angle, concerns, questions
  review ◀────── both results + text ────────▶ rewrite    summary and bullets, then checks for new claims
  answer questions ──────────────────────────▶ rewrite    works the answers in
+ edit any line      (stays in the browser)
+ run another round ─────────────────────────▶ recruiter, then rewrite, on the resume as it now stands
  save .docx (score calculated here)
 ```
 
@@ -28,6 +30,8 @@ Browser (site/)                                n8n (n8n/workflow.json)
 - After each rewrite, code (not AI) looks for numbers, and for tools or certifications named in the posting, that the
   bullet and the answers do not contain. Those rewrites start switched off, with a warning.
 - Job requirements the resume does not support become questions.
+- Later rounds also send the wording in the uploaded file, so claims cannot grow a little with each rewrite. Suggestions
+  that were not used are sent too, so they are not offered again. Anything the candidate types counts as their own account.
 
 ## Set up
 
@@ -46,7 +50,9 @@ Browser (site/)                                n8n (n8n/workflow.json)
 - The score is a weighted keyword match (must-have 3, preferred 2, nice to have 1), not any employer's real ATS score.
 - Successful live runs are not stored in n8n. Failed ones are, and they contain the resume text.
 - Entries containing links, tabs or tracked changes are left alone, to avoid damaging them. If an entry mixes
-  formatting, such as a bold opening phrase, a rewrite uses the formatting of its longest part.
+  formatting, such as a bold job title, a small edit keeps it; a full rewrite uses the formatting of its longest part.
+- Each round is two more Claude calls. The keywords are kept from the first round, so scores stay comparable.
+- Lines can be reworded in the page, but not added, removed or moved. Do that in Word.
 - A PDF stores only positions on a page, so its lines and bullets are worked out from the layout. Multi-column PDFs may
   come through in the wrong order. Scans, locked files, and PDFs whose letters are stored wrongly are refused with a reason.
 - The summary is found by its heading (Summary, Professional Summary, Profile and similar).
