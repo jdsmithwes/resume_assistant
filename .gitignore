@@ -4,7 +4,11 @@
 .venv/
 __pycache__/
 *.pyc
+# private facts about a candidate
+candidate-evidence*.yaml
+candidate-evidence*.yml
 # generated resumes
 *.docx
 *.pdf
 .DS_Store
+candidate-evidence.yaml
