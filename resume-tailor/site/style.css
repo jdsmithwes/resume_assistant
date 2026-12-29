@@ -105,3 +105,13 @@ aside a { color: var(--main); }
 .line.changed { border-left-color: var(--main); }
 .line.fixed { color: var(--soft); padding: 6px 8px 6px 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .line button { flex: none; font-size: 14px; padding: 4px 12px; }
+fieldset .flag.mild { color: var(--ink); font-weight: 400; }
+button.link { min-height: 0; padding: 0; border: 0; background: none; color: var(--main); font-size: 14px; text-decoration: underline; }
+.settled { margin-top: 22px; max-width: 70ch; }
+.settled .small { margin-bottom: 8px; }
+select { width: 100%; font: inherit; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 6px; padding: 10px; }
+aside label { margin-bottom: -6px; }
+#fixes { margin-top: 14px; }
+#fixes ul { padding-left: 20px; }
+#fixes li { margin-bottom: 6px; }
+#evidenceFile { font: inherit; font-size: 14px; max-width: 100%; margin-bottom: 8px; }
